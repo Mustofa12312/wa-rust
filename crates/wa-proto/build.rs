@@ -10,6 +10,7 @@ fn main() {
 
     let proto_files = [
         "proto/wa6.proto",
+        "proto/cert.proto",
         "proto/adv.proto",
         "proto/e2e.proto",
         "proto/syncd.proto",
@@ -19,7 +20,7 @@ fn main() {
     }
 
     let mut config = prost_build::Config::new();
-    config.bytes([".wa.e2e", ".wa.wa6", ".wa.adv", ".wa.syncd"]);
+    config.bytes([".wa.e2e", ".wa.wa6", ".wa.cert", ".wa.adv", ".wa.syncd"]);
     config
         .compile_protos(&proto_files, &[PathBuf::from("proto")])
         .expect("failed to compile WhatsApp protobuf schemas");

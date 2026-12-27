@@ -35,9 +35,22 @@ message ClientPayload {
   optional ConnectType connect_type = 12;
   optional ConnectReason connect_reason = 13;
   repeated int32 shards = 14;
+  optional uint32 connect_attempt_count = 16;
+  optional uint32 device = 18;
   optional DevicePairingRegistrationData device_pairing_data = 19;
-  optional uint32 lc = 24;
-  optional uint32 lid_db_migrated = 41;
+  optional Product product = 20;
+  optional bool oc = 23;
+  optional int32 lc = 24;
+  optional bool pull = 33;
+  optional bool lid_db_migrated = 41;
+
+  enum Product {
+    WHATSAPP = 0;
+    MESSENGER = 1;
+    INTEROP = 2;
+    INTEROP_MSGR = 3;
+    WHATSAPP_LID = 4;
+  }
 
   enum ConnectType {
     CELLULAR_UNKNOWN = 0;
@@ -64,6 +77,7 @@ message ClientPayload {
     ERROR_RECONNECT = 3;
     NETWORK_SWITCH = 4;
     PING_RECONNECT = 5;
+    UNKNOWN = 6;
   }
 
   message UserAgent {
@@ -109,12 +123,6 @@ message ClientPayload {
       IGLITE_ANDROID = 22;
       PAGE = 23;
       MACOS = 24;
-      OCULUS_MSG = 25;
-      MESSENGER = 26;
-      INTEROP = 27;
-      WEAR_OS = 28;
-      WEAR_OS_DEV = 29;
-      LINUX = 30;
     }
 
     enum ReleaseChannel {
@@ -199,21 +207,6 @@ message CompanionProps {
     SAFARI = 5;
     EDGE = 6;
     DESKTOP = 7;
-    IPAD = 8;
-    ANDROID_TABLET = 9;
-    OHANA = 10;
-    ALOHA = 11;
-    CATALINA = 12;
-    TCL_TV = 13;
-    IOS_PHONE = 14;
-    IOS_CATALYST = 15;
-    ANDROID_PHONE = 16;
-    ANDROID_AMBIGUOUS = 17;
-    WEAR_OS = 18;
-    AR_WRIST = 19;
-    AR_DEVICE = 20;
-    UWP = 21;
-    VR = 22;
   }
 
   message HistorySyncConfig {
@@ -224,5 +217,13 @@ message CompanionProps {
     optional uint32 recent_sync_days_limit = 5;
     optional bool support_call_log_history = 6;
     optional bool support_bot_user_agent_chat_history = 7;
+    optional bool support_cag_reactions_and_polls = 8;
+    optional bool support_biz_hosted_msg = 9;
+    optional bool support_recent_sync_chunk_message_count_tuning = 10;
+    optional bool support_hosted_group_msg = 11;
+    optional bool support_fbid_bot_chat_history = 12;
+    optional bool support_message_association = 14;
+    optional bool support_group_history = 15;
+    optional uint32 thumbnail_sync_days_limit = 19;
   }
 }

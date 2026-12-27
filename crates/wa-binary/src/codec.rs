@@ -198,6 +198,7 @@ fn try_pack_nibble(s: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => b - b'0',
             b'-' => 10,
             b'.' => 11,
+            b':' => 12,
             _ => return None,
         };
         nibbles.push(n);
@@ -470,6 +471,7 @@ fn unpack_nibble(val: u8, is_hex: bool) -> Result<char, BinaryError> {
             0..=9 => Ok((b'0' + val) as char),
             10 => Ok('-'),
             11 => Ok('.'),
+            12 => Ok(':'),
             15 => Ok('\0'),
             _ => Err(BinaryError::InvalidPackedChar(val)),
         }

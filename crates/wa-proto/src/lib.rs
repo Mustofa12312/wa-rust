@@ -4,6 +4,10 @@ pub mod wa6 {
     include!(concat!(env!("OUT_DIR"), "/wa.wa6.rs"));
 }
 
+pub mod cert {
+    include!(concat!(env!("OUT_DIR"), "/wa.cert.rs"));
+}
+
 pub mod adv {
     include!(concat!(env!("OUT_DIR"), "/wa.adv.rs"));
 }
