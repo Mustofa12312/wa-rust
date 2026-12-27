@@ -42,6 +42,7 @@ x25519-dalek = { version = "2.0", features = ["static_secrets", "reusable_secret
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 curve25519-dalek = "4.1"
 aes = "0.8"
+aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
 hmac = "0.12"
 sha2 = "0.10"

@@ -1,14 +1,21 @@
 use crate::error::CryptoError;
+use crate::signal::CurveKeyPair;
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use hkdf::Hkdf;
 use prost::Message;
-use snow::{Builder, HandshakeState, StatelessTransportState};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use wa_binary::DEFAULT_PROTOCOL_CONFIG;
 use wa_proto::cert::{cert_chain, CertChain};
 use wa_proto::wa6::{handshake_message, HandshakeMessage};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use xeddsa::xed25519::PublicKey as XedPublicKey;
 use xeddsa::Verify;
 
-const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
+const NOISE_START_PATTERN: [u8; 32] = *b"Noise_XX_25519_AESGCM_SHA256\x00\x00\x00\x00";
 const WA_CERT_ISSUER_SERIAL: u32 = 0;
 
 /// WhatsApp official root Curve25519/XEdDSA public key for verifying `NoiseCertificate` chains.
@@ -20,9 +27,31 @@ pub const WA_CERT_PUB_KEY: [u8; 32] = [
 
 /// Generates a fresh X25519 static keypair for Noise XX.
 pub fn generate_noise_keypair() -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
-    let builder = Builder::new(NOISE_PATTERN.parse()?);
-    let kp = builder.generate_keypair()?;
-    Ok((kp.private, kp.public))
+    let kp = CurveKeyPair::generate();
+    Ok((kp.private.to_vec(), kp.public.to_vec()))
+}
+
+fn generate_be_iv(count: u32) -> [u8; 12] {
+    let mut iv = [0u8; 12];
+    iv[8..12].copy_from_slice(&count.to_be_bytes());
+    iv
+}
+
+fn hkdf_extract_expand_64(salt: &[u8], data: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let hk = Hkdf::<Sha256>::new(Some(salt), data);
+    let mut okm = [0u8; 64];
+    hk.expand(&[], &mut okm).expect("64-byte HKDF expand");
+    let mut left = [0u8; 32];
+    let mut right = [0u8; 32];
+    left.copy_from_slice(&okm[..32]);
+    right.copy_from_slice(&okm[32..]);
+    (left, right)
+}
+
+fn x25519_dh(priv_bytes: &[u8; 32], pub_bytes: &[u8; 32]) -> [u8; 32] {
+    let sk = X25519Secret::from(*priv_bytes);
+    let pk = X25519PublicKey::from(*pub_bytes);
+    sk.diffie_hellman(&pk).to_bytes()
 }
 
 /// Verifies WhatsApp's `CertChain` (`WA_CERT_PUB_KEY` -> Intermediate -> Leaf -> `server_static_key`).
@@ -124,11 +153,12 @@ fn check_cert_validity(not_before: Option<u64>, not_after: Option<u64>) -> Resul
     Ok(())
 }
 
-/// Separate send/recv transport cipher states with independent 64-bit counters.
+/// Separate send/recv transport cipher states using WhatsApp's big-endian 12-byte AES-256-GCM IV.
 pub struct NoiseTransport {
-    state: StatelessTransportState,
-    send_nonce: u64,
-    recv_nonce: u64,
+    send_key: Aes256Gcm,
+    recv_key: Aes256Gcm,
+    send_counter: u32,
+    recv_counter: u32,
     remote_static: Option<Vec<u8>>,
 }
 
@@ -138,73 +168,149 @@ impl NoiseTransport {
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut out = vec![0u8; plaintext.len() + 16];
-        let len = self.state.write_message(self.send_nonce, plaintext, &mut out)?;
-        self.send_nonce = self
-            .send_nonce
+        let iv = generate_be_iv(self.send_counter);
+        self.send_counter = self
+            .send_counter
             .checked_add(1)
             .ok_or(CryptoError::DecryptionFailed)?;
-        out.truncate(len);
-        Ok(out)
+        self.send_key
+            .encrypt(Nonce::from_slice(&iv), plaintext)
+            .map_err(|_| CryptoError::DecryptionFailed)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if ciphertext.len() < 16 {
             return Err(CryptoError::DecryptionFailed);
         }
-        let mut out = vec![0u8; ciphertext.len()];
-        let len = self.state.read_message(self.recv_nonce, ciphertext, &mut out)?;
-        self.recv_nonce = self
-            .recv_nonce
+        let iv = generate_be_iv(self.recv_counter);
+        self.recv_counter = self
+            .recv_counter
             .checked_add(1)
             .ok_or(CryptoError::DecryptionFailed)?;
-        out.truncate(len);
-        Ok(out)
+        self.recv_key
+            .decrypt(Nonce::from_slice(&iv), ciphertext)
+            .map_err(|_| CryptoError::DecryptionFailed)
     }
 }
 
-/// Noise_XX_25519_AESGCM_SHA256 handshake state machine bound to the `WA\x06\x03` prologue.
+/// WhatsApp `Noise_XX_25519_AESGCM_SHA256` handshake state machine
+/// (bound to `WA\x06\x03` prologue and WhatsApp's big-endian GCM IV convention).
 pub struct NoiseHandshake {
-    state: HandshakeState,
+    hash: [u8; 32],
+    salt: [u8; 32],
+    key: Aes256Gcm,
+    counter: u32,
+    local_static: CurveKeyPair,
+    local_ephemeral: Option<CurveKeyPair>,
+    remote_ephemeral: Option<[u8; 32]>,
+    remote_static: Option<[u8; 32]>,
     is_initiator: bool,
     step: u8,
 }
 
 impl NoiseHandshake {
     pub fn new_initiator(private_key: &[u8]) -> Result<Self, CryptoError> {
-        let state = Builder::new(NOISE_PATTERN.parse()?)
-            .local_private_key(private_key)?
-            .prologue(&DEFAULT_PROTOCOL_CONFIG.noise_header)?
-            .build_initiator()?;
-        Ok(Self {
-            state,
-            is_initiator: true,
-            step: 0,
-        })
+        Self::init(private_key, true)
     }
 
     pub fn new_responder(private_key: &[u8]) -> Result<Self, CryptoError> {
-        let state = Builder::new(NOISE_PATTERN.parse()?)
-            .local_private_key(private_key)?
-            .prologue(&DEFAULT_PROTOCOL_CONFIG.noise_header)?
-            .build_responder()?;
-        Ok(Self {
-            state,
-            is_initiator: false,
+        Self::init(private_key, false)
+    }
+
+    fn init(private_key: &[u8], is_initiator: bool) -> Result<Self, CryptoError> {
+        let priv_arr: [u8; 32] =
+            private_key
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: private_key.len(),
+                })?;
+        let sk = X25519Secret::from(priv_arr);
+        let pk = X25519PublicKey::from(&sk);
+
+        let hash = NOISE_START_PATTERN;
+        let salt = hash;
+        let key = Aes256Gcm::new_from_slice(&hash).unwrap();
+
+        let mut hs = Self {
+            hash,
+            salt,
+            key,
+            counter: 0,
+            local_static: CurveKeyPair {
+                private: priv_arr,
+                public: pk.to_bytes(),
+            },
+            local_ephemeral: None,
+            remote_ephemeral: None,
+            remote_static: None,
+            is_initiator,
             step: 0,
-        })
+        };
+        hs.authenticate(&DEFAULT_PROTOCOL_CONFIG.noise_header);
+        Ok(hs)
+    }
+
+    fn authenticate(&mut self, data: &[u8]) {
+        let mut h = Sha256::new();
+        h.update(self.hash);
+        h.update(data);
+        self.hash = h.finalize().into();
+    }
+
+    fn mix_key(&mut self, ikm: &[u8]) {
+        self.counter = 0;
+        let (next_salt, next_key) = hkdf_extract_expand_64(&self.salt, ikm);
+        self.salt = next_salt;
+        self.key = Aes256Gcm::new_from_slice(&next_key).unwrap();
+    }
+
+    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let iv = generate_be_iv(self.counter);
+        self.counter += 1;
+        let ct = self
+            .key
+            .encrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: plaintext,
+                    aad: &self.hash,
+                },
+            )
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        self.authenticate(&ct);
+        Ok(ct)
+    }
+
+    fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let iv = generate_be_iv(self.counter);
+        self.counter += 1;
+        let pt = self
+            .key
+            .decrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.hash,
+                },
+            )
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+        self.authenticate(ciphertext);
+        Ok(pt)
     }
 
     /// Initiator Step 1: builds `HandshakeMessage { client_hello }` containing ephemeral key `-> e`.
     pub fn start_client_hello(&mut self) -> Result<Vec<u8>, CryptoError> {
         assert!(self.is_initiator && self.step == 0);
-        let mut msg_buf = [0u8; 64];
-        let len = self.state.write_message(&[], &mut msg_buf)?;
+        let eph = CurveKeyPair::generate();
+        self.authenticate(&eph.public);
+        let e_pub = eph.public.to_vec();
+        self.local_ephemeral = Some(eph);
         self.step = 1;
 
         let hs = HandshakeMessage {
             client_hello: Some(handshake_message::ClientHello {
-                ephemeral: Some(msg_buf[..len].to_vec().into()),
+                ephemeral: Some(e_pub.into()),
                 static_key: None,
                 payload: None,
             }),
@@ -214,7 +320,7 @@ impl NoiseHandshake {
         Ok(hs.encode_to_vec())
     }
 
-    /// Responder Step 1 -> 2: reads ClientHello and produces `HandshakeMessage { server_hello }`.
+    /// Responder Step 1 -> 2: reads `ClientHello` and produces `HandshakeMessage { server_hello }`.
     pub fn respond_server_hello(
         &mut self,
         client_hello_proto: &[u8],
@@ -225,26 +331,37 @@ impl NoiseHandshake {
         let ch = hs
             .client_hello
             .ok_or_else(|| CryptoError::MissingState("missing client_hello".into()))?;
-        let ephemeral = ch
+        let c_eph: [u8; 32] = ch
             .ephemeral
-            .ok_or_else(|| CryptoError::MissingState("missing client_hello.ephemeral".into()))?;
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing client_hello.ephemeral".into()))?
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidKeyLength {
+                expected: 32,
+                actual: 0,
+            })?;
 
-        let mut sink = [0u8; 128];
-        self.state.read_message(&ephemeral, &mut sink)?;
+        self.authenticate(&c_eph);
+        self.remote_ephemeral = Some(c_eph);
 
-        let mut out = vec![0u8; 256 + server_cert_payload.len()];
-        let len = self.state.write_message(server_cert_payload, &mut out)?;
-        out.truncate(len);
+        let s_eph = CurveKeyPair::generate();
+        self.authenticate(&s_eph.public);
+        self.mix_key(&x25519_dh(&s_eph.private, &c_eph));
+
+        let s_pub = self.local_static.public;
+        let s_enc = self.encrypt_and_hash(&s_pub)?;
+        self.mix_key(&x25519_dh(&self.local_static.private, &c_eph));
+
+        let payload_enc = self.encrypt_and_hash(server_cert_payload)?;
+        let se_pub = s_eph.public.to_vec();
+        self.local_ephemeral = Some(s_eph);
         self.step = 1;
-
-        let e = out[..32].to_vec();
-        let s_enc = out[32..80].to_vec();
-        let payload_enc = out[80..].to_vec();
 
         let resp = HandshakeMessage {
             client_hello: None,
             server_hello: Some(handshake_message::ServerHello {
-                ephemeral: Some(e.into()),
+                ephemeral: Some(se_pub.into()),
                 static_key: Some(s_enc.into()),
                 payload: Some(payload_enc.into()),
             }),
@@ -275,54 +392,75 @@ impl NoiseHandshake {
             .server_hello
             .ok_or_else(|| CryptoError::MissingState("missing server_hello".into()))?;
 
-        let mut noise_msg2 = Vec::new();
-        if let Some(e) = &sh.ephemeral {
-            noise_msg2.extend_from_slice(e);
-        }
-        if let Some(s) = &sh.static_key {
-            noise_msg2.extend_from_slice(s);
-        }
-        if let Some(p) = &sh.payload {
-            noise_msg2.extend_from_slice(p);
-        }
+        let s_eph: [u8; 32] = sh
+            .ephemeral
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing server_hello.ephemeral".into()))?
+            .as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidKeyLength {
+                expected: 32,
+                actual: 0,
+            })?;
+        let s_static_enc = sh
+            .static_key
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing server_hello.static".into()))?;
+        let s_cert_enc = sh
+            .payload
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing server_hello.payload".into()))?;
 
-        let mut server_payload = vec![0u8; noise_msg2.len() + 64];
-        let p_len = self.state.read_message(&noise_msg2, &mut server_payload)?;
-        server_payload.truncate(p_len);
+        let c_eph = self
+            .local_ephemeral
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing client ephemeral".into()))?
+            .clone();
 
-        let remote_static = self.state.get_remote_static().map(|s| s.to_vec());
+        self.authenticate(&s_eph);
+        self.mix_key(&x25519_dh(&c_eph.private, &s_eph));
+
+        let s_static_vec = self.decrypt_and_hash(s_static_enc)?;
+        let s_static: [u8; 32] =
+            s_static_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: s_static_vec.len(),
+                })?;
+        self.remote_static = Some(s_static);
+        self.mix_key(&x25519_dh(&c_eph.private, &s_static));
+
+        let server_payload = self.decrypt_and_hash(s_cert_enc)?;
         if verify_cert {
-            let static_key = remote_static
-                .as_deref()
-                .ok_or_else(|| CryptoError::MissingState("missing server static key".into()))?;
-            verify_server_cert(&server_payload, static_key)?;
+            verify_server_cert(&server_payload, &s_static)?;
         }
 
-        let mut out = vec![0u8; client_payload.len() + 128];
-        let len = self.state.write_message(client_payload, &mut out)?;
-        out.truncate(len);
+        let c_static_pub = self.local_static.public;
+        let c_static_enc = self.encrypt_and_hash(&c_static_pub)?;
+        self.mix_key(&x25519_dh(&self.local_static.private, &s_eph));
 
-        let s_enc = out[..48].to_vec();
-        let payload_enc = out[48..].to_vec();
-
+        let payload_enc = self.encrypt_and_hash(client_payload)?;
         let finish_msg = HandshakeMessage {
             client_hello: None,
             server_hello: None,
             client_finish: Some(handshake_message::ClientFinish {
-                static_key: Some(s_enc.into()),
+                static_key: Some(c_static_enc.into()),
                 payload: Some(payload_enc.into()),
             }),
         };
 
-        let transport = self.state.into_stateless_transport_mode()?;
+        let (write_key, read_key) = hkdf_extract_expand_64(&self.salt, &[]);
         Ok((
             finish_msg.encode_to_vec(),
             server_payload,
             NoiseTransport {
-                state: transport,
-                send_nonce: 0,
-                recv_nonce: 0,
-                remote_static,
+                send_key: Aes256Gcm::new_from_slice(&write_key).unwrap(),
+                recv_key: Aes256Gcm::new_from_slice(&read_key).unwrap(),
+                send_counter: 0,
+                recv_counter: 0,
+                remote_static: Some(s_static.to_vec()),
             },
         ))
     }
@@ -337,28 +475,43 @@ impl NoiseHandshake {
         let cf = hs
             .client_finish
             .ok_or_else(|| CryptoError::MissingState("missing client_finish".into()))?;
+        let c_static_enc = cf
+            .static_key
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing client_finish.static".into()))?;
+        let c_payload_enc = cf
+            .payload
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing client_finish.payload".into()))?;
 
-        let mut noise_msg3 = Vec::new();
-        if let Some(s) = &cf.static_key {
-            noise_msg3.extend_from_slice(s);
-        }
-        if let Some(p) = &cf.payload {
-            noise_msg3.extend_from_slice(p);
-        }
+        let s_eph = self
+            .local_ephemeral
+            .as_ref()
+            .ok_or_else(|| CryptoError::MissingState("missing server ephemeral".into()))?
+            .clone();
 
-        let mut client_payload = vec![0u8; noise_msg3.len() + 64];
-        let p_len = self.state.read_message(&noise_msg3, &mut client_payload)?;
-        client_payload.truncate(p_len);
+        let c_static_vec = self.decrypt_and_hash(c_static_enc)?;
+        let c_static: [u8; 32] =
+            c_static_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: c_static_vec.len(),
+                })?;
+        self.mix_key(&x25519_dh(&s_eph.private, &c_static));
 
-        let remote_static = self.state.get_remote_static().map(|s| s.to_vec());
-        let transport = self.state.into_stateless_transport_mode()?;
+        let client_payload = self.decrypt_and_hash(c_payload_enc)?;
+        let (init_write, init_read) = hkdf_extract_expand_64(&self.salt, &[]);
+
         Ok((
             client_payload,
             NoiseTransport {
-                state: transport,
-                send_nonce: 0,
-                recv_nonce: 0,
-                remote_static,
+                send_key: Aes256Gcm::new_from_slice(&init_read).unwrap(),
+                recv_key: Aes256Gcm::new_from_slice(&init_write).unwrap(),
+                send_counter: 0,
+                recv_counter: 0,
+                remote_static: Some(c_static.to_vec()),
             },
         ))
     }

@@ -7,11 +7,11 @@ license.workspace = true
 [dependencies]
 wa-proto = { path = "../wa-proto" }
 wa-binary = { path = "../wa-binary" }
-snow = { workspace = true }
 x25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
 curve25519-dalek = { workspace = true }
 aes = { workspace = true }
+aes-gcm = { workspace = true }
 cbc = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
