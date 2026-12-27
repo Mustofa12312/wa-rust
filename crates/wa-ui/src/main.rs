@@ -113,13 +113,13 @@ async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<(
     let (handle, join) = spawn_client(client_cfg)?;
     let mut rx = handle.subscribe();
 
-    if let Some(id) = handle.store().load_device_identity()? {
-        if let Some(jid) = id.jid {
-            println!("Perangkat sudah tertaut sebagai {jid}.");
-            handle.send_command(ClientCommand::Shutdown).await?;
-            let _ = join.await;
-            return Ok(());
-        }
+    if let Some(id) = handle.store().load_device_identity()?
+        && let Some(jid) = id.jid
+    {
+        println!("Perangkat sudah tertaut sebagai {jid}.");
+        handle.send_command(ClientCommand::Shutdown).await?;
+        let _ = join.await;
+        return Ok(());
     }
 
     println!("Menghubungkan ke WhatsApp server untuk pairing QR...");
@@ -232,4 +232,36 @@ fn seed_demo_data(paths: &XdgPaths) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qr::render_qr_unicode;
+
+    #[test]
+    fn qr_unicode_render_non_empty() {
+        let rendered = render_qr_unicode("ref123,noisePub,identPub,advSecret");
+        assert!(rendered.lines().count() > 8);
+        assert!(rendered.contains('█') || rendered.contains('▀') || rendered.contains('▄'));
+    }
+
+    #[test]
+    fn config_create_and_reload() {
+        let dir = std::env::temp_dir().join(format!("wa_ui_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = XdgPaths {
+            config_file: dir.join("config.toml"),
+            data_dir: dir.join("data"),
+            db_path: dir.join("data/wa.db"),
+            media_dir: dir.join("data/media"),
+            state_dir: dir.join("state"),
+        };
+        let cfg1 = load_or_create_config(&paths).unwrap();
+        assert_eq!(cfg1.page_size, 40);
+        let cfg2 = load_or_create_config(&paths).unwrap();
+        assert_eq!(cfg2.push_name, cfg1.push_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -111,12 +111,11 @@ impl TuiApp {
                 self.handle_client_event(ev);
             }
 
-            if event::poll(tick_rate)? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
-                        self.handle_key(key.code, key.modifiers).await;
-                    }
-                }
+            if event::poll(tick_rate)?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                self.handle_key(key.code, key.modifiers).await;
             }
         }
         Ok(())
@@ -190,16 +189,16 @@ impl TuiApp {
                         send_desktop_notification(&msg.sender_jid, &msg.body);
                     }
                 }
-                if self.active_chat_jid.as_deref() == Some(&msg.chat_jid) {
-                    if !self.messages.iter().any(|m| m.id == msg.id) {
-                        self.messages.push(msg);
-                        if self.messages.len() > self.page_size * 3 {
-                            let excess = self.messages.len() - self.page_size * 2;
-                            self.messages.drain(..excess);
-                            self.has_more_messages = true;
-                        }
-                        self.msg_state.select(Some(self.messages.len() - 1));
+                if self.active_chat_jid.as_deref() == Some(&msg.chat_jid)
+                    && !self.messages.iter().any(|m| m.id == msg.id)
+                {
+                    self.messages.push(msg);
+                    if self.messages.len() > self.page_size * 3 {
+                        let excess = self.messages.len() - self.page_size * 2;
+                        self.messages.drain(..excess);
+                        self.has_more_messages = true;
                     }
+                    self.msg_state.select(Some(self.messages.len() - 1));
                 }
             }
             ClientEvent::MessageAckUpdated { msg_id, status } => {
@@ -261,19 +260,19 @@ impl TuiApp {
                 }
                 KeyCode::Enter => {
                     let text = self.input.trim().to_string();
-                    if !text.is_empty() {
-                        if let Some(chat_jid) = self.active_chat_jid.clone() {
-                            let reply_to = self.reply_to_id.take();
-                            self.input.clear();
-                            let _ = self
-                                .handle
-                                .send_command(ClientCommand::SendText {
-                                    chat_jid,
-                                    text,
-                                    reply_to,
-                                })
-                                .await;
-                        }
+                    if !text.is_empty()
+                        && let Some(chat_jid) = self.active_chat_jid.clone()
+                    {
+                        let reply_to = self.reply_to_id.take();
+                        self.input.clear();
+                        let _ = self
+                            .handle
+                            .send_command(ClientCommand::SendText {
+                                chat_jid,
+                                text,
+                                reply_to,
+                            })
+                            .await;
                     }
                 }
                 KeyCode::Backspace => {
@@ -352,44 +351,42 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('d') if self.focus == FocusPane::Messages => {
-                if let Some(sel) = self.msg_state.selected().and_then(|i| self.messages.get(i)) {
-                    if sel.has_media {
-                        let _ = self
-                            .handle
-                            .send_command(ClientCommand::DownloadMedia {
-                                msg_id: sel.id.clone(),
-                            })
-                            .await;
-                    }
+                if let Some(sel) = self.msg_state.selected().and_then(|i| self.messages.get(i))
+                    && sel.has_media
+                {
+                    let _ = self
+                        .handle
+                        .send_command(ClientCommand::DownloadMedia {
+                            msg_id: sel.id.clone(),
+                        })
+                        .await;
                 }
             }
-            KeyCode::Enter => {
-                if self.focus == FocusPane::ChatList {
-                    if let Some(chat) = self
-                        .chat_state
-                        .selected()
-                        .and_then(|i| self.chats.get(i))
-                        .cloned()
-                    {
-                        // Release previous chat message buffer immediately per PRD FR-17
-                        self.messages.clear();
-                        self.msg_state.select(None);
-                        self.has_more_messages = false;
-                        self.active_chat_jid = Some(chat.jid.clone());
-                        self.focus = FocusPane::Input;
-                        let _ = self
-                            .handle
-                            .send_command(ClientCommand::FetchMessages {
-                                chat_jid: chat.jid.clone(),
-                                before_timestamp: None,
-                                limit: self.page_size,
-                            })
-                            .await;
-                        let _ = self
-                            .handle
-                            .send_command(ClientCommand::MarkRead { chat_jid: chat.jid })
-                            .await;
-                    }
+            KeyCode::Enter if self.focus == FocusPane::ChatList => {
+                if let Some(chat) = self
+                    .chat_state
+                    .selected()
+                    .and_then(|i| self.chats.get(i))
+                    .cloned()
+                {
+                    // Release previous chat message buffer immediately per PRD FR-17
+                    self.messages.clear();
+                    self.msg_state.select(None);
+                    self.has_more_messages = false;
+                    self.active_chat_jid = Some(chat.jid.clone());
+                    self.focus = FocusPane::Input;
+                    let _ = self
+                        .handle
+                        .send_command(ClientCommand::FetchMessages {
+                            chat_jid: chat.jid.clone(),
+                            before_timestamp: None,
+                            limit: self.page_size,
+                        })
+                        .await;
+                    let _ = self
+                        .handle
+                        .send_command(ClientCommand::MarkRead { chat_jid: chat.jid })
+                        .await;
                 }
             }
             _ => {}

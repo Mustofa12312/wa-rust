@@ -295,9 +295,10 @@ mod tests {
                                 .unwrap();
                         }
                     }
-                    ClientEvent::MessageAckUpdated { status, .. }
-                        if status == MessageStatus::ServerAck =>
-                    {
+                    ClientEvent::MessageAckUpdated {
+                        status: MessageStatus::ServerAck,
+                        ..
+                    } => {
                         got_server_ack = true;
                     }
                     _ => {}

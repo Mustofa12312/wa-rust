@@ -75,25 +75,25 @@ fn apply_sync_action(
     };
     let ts = val.timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
 
-    if let Some(contact) = &val.contact_action {
-        if let Some(jid) = target_jid.as_deref() {
-            store.upsert_contact(&ContactRecord {
-                jid: jid.to_string(),
-                name: contact.full_name.clone().or_else(|| contact.first_name.clone()),
-                push_name: None,
-                updated_at: ts,
-            })?;
-        }
+    if let Some(contact) = &val.contact_action
+        && let Some(jid) = target_jid.as_deref()
+    {
+        store.upsert_contact(&ContactRecord {
+            jid: jid.to_string(),
+            name: contact.full_name.clone().or_else(|| contact.first_name.clone()),
+            push_name: None,
+            updated_at: ts,
+        })?;
     }
 
     if let Some(jid) = target_jid.as_deref() {
         let pinned = val.pin_action.as_ref().and_then(|p| p.pinned);
         let archived = val.archive_chat_action.as_ref().and_then(|a| a.archived);
-        let muted_until = val.mute_action.as_ref().and_then(|m| {
+        let muted_until = val.mute_action.as_ref().map(|m| {
             if m.muted == Some(true) {
-                Some(m.mute_end_timestamp.unwrap_or(i64::MAX))
+                m.mute_end_timestamp.unwrap_or(i64::MAX)
             } else {
-                Some(0)
+                0
             }
         });
         if pinned.is_some() || archived.is_some() || muted_until.is_some() {
@@ -115,10 +115,10 @@ fn apply_sync_action(
 fn extract_jid_from_index(idx_str: &str) -> Option<String> {
     if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(idx_str) {
         for item in arr.iter().skip(1) {
-            if let Some(s) = item.as_str() {
-                if s.contains('@') {
-                    return Some(s.to_string());
-                }
+            if let Some(s) = item.as_str()
+                && s.contains('@')
+            {
+                return Some(s.to_string());
             }
         }
     }

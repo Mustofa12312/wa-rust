@@ -172,10 +172,10 @@ impl SenderKeyState {
         while self.iteration < target {
             let (next_ck, seed) = advance_sender_chain(&self.chain_key);
             self.chain_key = next_ck;
-            if self.message_keys.len() >= MAX_SENDER_KEY_SKIP as usize {
-                if let Some(k) = self.message_keys.keys().next().cloned() {
-                    self.message_keys.remove(&k);
-                }
+            if self.message_keys.len() >= MAX_SENDER_KEY_SKIP as usize
+                && let Some(k) = self.message_keys.keys().next().cloned()
+            {
+                self.message_keys.remove(&k);
             }
             self.message_keys.insert(self.iteration, seed);
             self.iteration += 1;

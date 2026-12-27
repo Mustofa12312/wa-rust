@@ -37,10 +37,10 @@ pub struct WaStore {
 
 impl WaStore {
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_secure_dir(parent)?;
-            }
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_secure_dir(parent)?;
         }
         let mut conn = Connection::open(db_path)?;
         run_migrations(&mut conn)?;

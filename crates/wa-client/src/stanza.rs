@@ -25,7 +25,7 @@ pub fn build_client_payload(
 
     let user_agent = UserAgent {
         platform: Some(user_agent::Platform::Web as i32),
-        app_version: Some(app_version.clone()),
+        app_version: Some(app_version),
         os_version: Some("0.1".to_string()),
         manufacturer: Some(String::new()),
         device: Some("Linux".to_string()),

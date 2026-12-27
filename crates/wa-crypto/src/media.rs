@@ -113,7 +113,8 @@ pub fn encrypt_media_stream<R: Read, W: Write>(
         // Process full 16-byte AES blocks, leaving up to 15 bytes (or final block) for padding
         let full_blocks = (carry.len().saturating_sub(1) / 16) * 16;
         if full_blocks > 0 {
-            for chunk in carry[..full_blocks].chunks_exact_mut(16) {
+            let (chunks, _) = carry[..full_blocks].as_chunks_mut::<16>();
+            for chunk in chunks {
                 let block = aes::cipher::generic_array::GenericArray::from_mut_slice(chunk);
                 use aes::cipher::BlockEncryptMut as _;
                 enc.encrypt_block_mut(block);
@@ -179,7 +180,8 @@ pub fn decrypt_media_stream<R: Read, W: Write>(
             let safe_len = ((pending.len() - 26) / 16) * 16;
             if safe_len > 0 {
                 mac.update(&pending[..safe_len]);
-                for chunk in pending[..safe_len].chunks_exact_mut(16) {
+                let (chunks, _) = pending[..safe_len].as_chunks_mut::<16>();
+                for chunk in chunks {
                     let block = aes::cipher::generic_array::GenericArray::from_mut_slice(chunk);
                     use aes::cipher::BlockDecryptMut as _;
                     dec.decrypt_block_mut(block);
@@ -215,10 +217,10 @@ pub fn decrypt_media_stream<R: Read, W: Write>(
     writer.flush()?;
 
     let file_hash: [u8; 32] = plain_hasher.finalize().into();
-    if let Some(expected) = expected_file_sha256 {
-        if file_hash.as_slice().ct_eq(expected).unwrap_u8() != 1 {
-            return Err(CryptoError::ChecksumMismatch);
-        }
+    if let Some(expected) = expected_file_sha256
+        && file_hash.as_slice().ct_eq(expected).unwrap_u8() != 1
+    {
+        return Err(CryptoError::ChecksumMismatch);
     }
 
     Ok(file_hash)

@@ -387,10 +387,10 @@ impl SessionState {
             while self.recv_count < until {
                 let (next_ck, mk) = kdf_ck(&ck);
                 ck = next_ck;
-                if self.skipped_keys.len() >= MAX_SKIPPED_CACHE {
-                    if let Some(first_key) = self.skipped_keys.keys().next().cloned() {
-                        self.skipped_keys.remove(&first_key);
-                    }
+                if self.skipped_keys.len() >= MAX_SKIPPED_CACHE
+                    && let Some(first_key) = self.skipped_keys.keys().next().cloned()
+                {
+                    self.skipped_keys.remove(&first_key);
                 }
                 self.skipped_keys.insert((rkey_hex.clone(), self.recv_count), mk);
                 self.recv_count += 1;

@@ -25,6 +25,8 @@ use wa_store::{MessageStatus, StoredMessage, WaStore};
 const BOUNDED_CHANNEL_CAPACITY: usize = 256;
 const MAX_DECRYPT_RETRIES: u8 = 3;
 
+type DecryptOutcome = (Vec<u8>, Option<(SessionState, Option<u32>)>);
+
 #[derive(Clone)]
 pub struct WaClientHandle {
     cmd_tx: mpsc::Sender<ClientCommand>,
@@ -511,22 +513,22 @@ impl ClientEngine {
         let iq_type = node.get_attr_str("type").unwrap_or_default();
 
         if let Some(pair) = node.find_child("pair-device") {
-            if let Some(ref_node) = pair.find_child("ref") {
-                if let Some(ref_bytes) = ref_node.content_bytes() {
-                    let ref_str = String::from_utf8_lossy(ref_bytes).to_string();
-                    if let Some(identity) = self.store.load_device_identity()? {
-                        let qr = format_qr_payload(&ref_str, &identity);
-                        self.emit(ClientEvent::ConnectionStateChanged(
-                            ConnectionState::WaitingForQr,
-                        ));
-                        self.emit(ClientEvent::QrCodeUpdated(qr));
-                    }
-                    let ack = wa_binary::Node::new("iq")
-                        .attr("id", iq_id)
-                        .attr("type", "result")
-                        .attr_jid("to", Jid::server_only("s.whatsapp.net"));
-                    transport.send_node(&ack).await?;
+            if let Some(ref_node) = pair.find_child("ref")
+                && let Some(ref_bytes) = ref_node.content_bytes()
+            {
+                let ref_str = String::from_utf8_lossy(ref_bytes).to_string();
+                if let Some(identity) = self.store.load_device_identity()? {
+                    let qr = format_qr_payload(&ref_str, &identity);
+                    self.emit(ClientEvent::ConnectionStateChanged(
+                        ConnectionState::WaitingForQr,
+                    ));
+                    self.emit(ClientEvent::QrCodeUpdated(qr));
                 }
+                let ack = wa_binary::Node::new("iq")
+                    .attr("id", iq_id)
+                    .attr("type", "result")
+                    .attr_jid("to", Jid::server_only("s.whatsapp.net"));
+                transport.send_node(&ack).await?;
             }
             return Ok(());
         }
@@ -654,15 +656,14 @@ impl ClientEngine {
         let e2e = E2eMessage::decode(plaintext.as_slice())
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
-        if let Some(sk_dist) = &e2e.sender_key_distribution_message {
-            if let (Some(gid), Some(dist_bytes)) = (
+        if let Some(sk_dist) = &e2e.sender_key_distribution_message
+            && let (Some(gid), Some(dist_bytes)) = (
                 &sk_dist.group_id,
                 &sk_dist.axolotl_sender_key_distribution_message,
-            ) {
-                if let Ok(sk_state) = SenderKeyState::from_distribution_bytes(dist_bytes) {
-                    let _ = self.store.save_sender_key(gid, &sender_bare, &sk_state);
-                }
-            }
+            )
+            && let Ok(sk_state) = SenderKeyState::from_distribution_bytes(dist_bytes)
+        {
+            let _ = self.store.save_sender_key(gid, &sender_bare, &sk_state);
         }
 
         if let Some(proto_msg) = &e2e.protocol_message {
@@ -718,7 +719,7 @@ impl ClientEngine {
         sender_bare: &str,
         device_id: u16,
         ct_bytes: &[u8],
-    ) -> Result<(Vec<u8>, Option<(SessionState, Option<u32>)>), ClientError> {
+    ) -> Result<DecryptOutcome, ClientError> {
         let spk = self
             .store
             .load_latest_signed_prekey()?
@@ -741,7 +742,7 @@ impl ClientEngine {
         sender_bare: &str,
         device_id: u16,
         ct_bytes: &[u8],
-    ) -> Result<(Vec<u8>, Option<(SessionState, Option<u32>)>), ClientError> {
+    ) -> Result<DecryptOutcome, ClientError> {
         let mut sess = self
             .store
             .load_session(sender_bare, device_id)?
@@ -755,7 +756,7 @@ impl ClientEngine {
         group_bare: &str,
         sender_bare: &str,
         ct_bytes: &[u8],
-    ) -> Result<(Vec<u8>, Option<(SessionState, Option<u32>)>), ClientError> {
+    ) -> Result<DecryptOutcome, ClientError> {
         let mut sk = self
             .store
             .load_sender_key(group_bare, sender_bare)?
@@ -768,14 +769,14 @@ impl ClientEngine {
     fn handle_protocol_message(&self, proto: &ProtocolMessage) -> Result<(), ClientError> {
         if let Some(share) = &proto.app_state_sync_key_share {
             for k in &share.keys {
-                if let (Some(id), Some(data)) = (&k.key_id, &k.key_data) {
-                    if let Some(raw) = &data.key_data {
-                        self.store.save_app_state_key(
-                            id,
-                            raw,
-                            data.timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-                        )?;
-                    }
+                if let (Some(id), Some(data)) = (&k.key_id, &k.key_data)
+                    && let Some(raw) = &data.key_data
+                {
+                    self.store.save_app_state_key(
+                        id,
+                        raw,
+                        data.timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+                    )?;
                 }
             }
         }
@@ -815,12 +816,11 @@ impl ClientEngine {
                 if col.tag == "collection" {
                     let name = col.get_attr_str("name").unwrap_or_else(|| "regular".into());
                     for patch_node in col.children_nodes() {
-                        if patch_node.tag == "patch" {
-                            if let Some(bytes) = patch_node.content_bytes() {
-                                if let Ok(patch) = SyncdPatch::decode(bytes) {
-                                    let _ = apply_syncd_patch(&self.store, &name, &patch);
-                                }
-                            }
+                        if patch_node.tag == "patch"
+                            && let Some(bytes) = patch_node.content_bytes()
+                            && let Ok(patch) = SyncdPatch::decode(bytes)
+                        {
+                            let _ = apply_syncd_patch(&self.store, &name, &patch);
                         }
                     }
                 }
