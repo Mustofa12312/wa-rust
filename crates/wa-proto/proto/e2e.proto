@@ -1,0 +1,247 @@
+syntax = "proto2";
+package wa.e2e;
+
+message Message {
+  optional string conversation = 1;
+  optional SenderKeyDistributionMessage sender_key_distribution_message = 2;
+  optional ImageMessage image_message = 3;
+  optional ExtendedTextMessage extended_text_message = 6;
+  optional DocumentMessage document_message = 7;
+  optional AudioMessage audio_message = 8;
+  optional ProtocolMessage protocol_message = 12;
+  optional MessageContextInfo message_context_info = 35;
+  optional DeviceSentMessage device_sent_message = 31;
+}
+
+message MessageContextInfo {
+  optional DeviceListMetadata device_list_metadata = 1;
+  optional int32 device_list_metadata_version = 2;
+  optional bytes message_secret = 3;
+}
+
+message DeviceListMetadata {
+  optional bytes sender_key_hash = 1;
+  optional uint64 sender_timestamp = 2;
+  repeated uint32 sender_key_indexes = 3 [packed = true];
+  optional bytes recipient_key_hash = 8;
+  optional uint64 recipient_timestamp = 9;
+  repeated uint32 recipient_key_indexes = 10 [packed = true];
+}
+
+message DeviceSentMessage {
+  optional string destination_jid = 1;
+  optional Message message = 2;
+  optional string phash = 3;
+}
+
+message ContextInfo {
+  optional string stanza_id = 1;
+  optional string participant = 2;
+  optional Message quoted_message = 3;
+  optional string remote_jid = 4;
+  repeated string mentioned_jid = 15;
+}
+
+message ExtendedTextMessage {
+  optional string text = 1;
+  optional string matched_text = 2;
+  optional string canonical_url = 4;
+  optional string description = 5;
+  optional string title = 6;
+  optional ContextInfo context_info = 17;
+}
+
+message ImageMessage {
+  optional string url = 1;
+  optional string mimetype = 2;
+  optional string caption = 3;
+  optional bytes file_sha256 = 4;
+  optional uint64 file_length = 5;
+  optional uint32 height = 6;
+  optional uint32 width = 7;
+  optional bytes media_key = 8;
+  optional bytes file_enc_sha256 = 9;
+  optional string direct_path = 11;
+  optional int64 media_key_timestamp = 12;
+  optional bytes jpeg_thumbnail = 16;
+  optional ContextInfo context_info = 17;
+}
+
+message DocumentMessage {
+  optional string url = 1;
+  optional string mimetype = 2;
+  optional string title = 3;
+  optional bytes file_sha256 = 4;
+  optional uint64 file_length = 5;
+  optional uint32 page_count = 6;
+  optional bytes media_key = 7;
+  optional string file_name = 8;
+  optional bytes file_enc_sha256 = 9;
+  optional string direct_path = 10;
+  optional int64 media_key_timestamp = 11;
+  optional ContextInfo context_info = 17;
+  optional string caption = 20;
+}
+
+message AudioMessage {
+  optional string url = 1;
+  optional string mimetype = 2;
+  optional bytes file_sha256 = 3;
+  optional uint64 file_length = 4;
+  optional uint32 seconds = 5;
+  optional bool ptt = 6;
+  optional bytes media_key = 7;
+  optional bytes file_enc_sha256 = 8;
+  optional string direct_path = 9;
+  optional int64 media_key_timestamp = 10;
+  optional ContextInfo context_info = 17;
+}
+
+message SenderKeyDistributionMessage {
+  optional string group_id = 1;
+  optional bytes axolotl_sender_key_distribution_message = 2;
+}
+
+message ProtocolMessage {
+  optional MessageKey key = 1;
+  optional Type type = 2;
+  optional uint32 ephemeral_expiration = 4;
+  optional HistorySyncNotification history_sync_notification = 6;
+  optional AppStateSyncKeyShare app_state_sync_key_share = 7;
+  optional Message edited_message = 14;
+  optional int64 timestamp_ms = 15;
+
+  enum Type {
+    REVOKE = 0;
+    EPHEMERAL_SETTING = 3;
+    EPHEMERAL_SYNC_RESPONSE = 4;
+    HISTORY_SYNC_NOTIFICATION = 5;
+    APP_STATE_SYNC_KEY_SHARE = 6;
+    APP_STATE_SYNC_KEY_REQUEST = 7;
+    INITIAL_SECURITY_NOTIFICATION_SETTING_SYNC = 9;
+    MESSAGE_EDIT = 14;
+  }
+}
+
+message MessageKey {
+  optional string remote_jid = 1;
+  optional bool from_me = 2;
+  optional string id = 3;
+  optional string participant = 4;
+}
+
+message HistorySyncNotification {
+  optional bytes file_sha256 = 1;
+  optional uint64 file_length = 2;
+  optional bytes media_key = 3;
+  optional bytes file_enc_sha256 = 4;
+  optional string direct_path = 5;
+  optional HistorySyncType sync_type = 6;
+  optional uint32 chunk_order = 7;
+  optional string original_message_id = 8;
+
+  enum HistorySyncType {
+    INITIAL_BOOTSTRAP = 0;
+    INITIAL_STATUS_V3 = 1;
+    FULL = 2;
+    RECENT = 3;
+    PUSH_NAME = 4;
+    NON_BLOCKING_DATA = 5;
+    ON_DEMAND = 6;
+  }
+}
+
+message AppStateSyncKeyShare {
+  repeated AppStateSyncKey keys = 1;
+}
+
+message AppStateSyncKey {
+  optional bytes key_id = 1;
+  optional AppStateSyncKeyData key_data = 2;
+}
+
+message AppStateSyncKeyData {
+  optional bytes key_data = 1;
+  optional int64 timestamp = 3;
+}
+
+// Signal wire messages (whisper / prekey / sender key)
+message SignalMessage {
+  optional bytes ratchet_key = 1;
+  optional uint32 counter = 2;
+  optional uint32 previous_counter = 3;
+  optional bytes ciphertext = 4;
+}
+
+message PreKeySignalMessage {
+  optional uint32 registration_id = 5;
+  optional uint32 pre_key_id = 1;
+  optional uint32 signed_pre_key_id = 6;
+  optional bytes base_key = 2;
+  optional bytes identity_key = 3;
+  optional bytes message = 4;
+}
+
+message SenderKeyMessage {
+  optional uint32 id = 1;
+  optional uint32 iteration = 2;
+  optional bytes ciphertext = 3;
+}
+
+message SenderKeyDistributionWire {
+  optional uint32 id = 1;
+  optional uint32 iteration = 2;
+  optional bytes chain_key = 3;
+  optional bytes signing_key = 4;
+}
+
+// History sync payload
+message HistorySync {
+  optional HistorySyncNotification.HistorySyncType sync_type = 1;
+  repeated Conversation conversations = 2;
+  repeated WebMessageInfo status_v3_messages = 3;
+  optional uint32 chunk_order = 5;
+  optional uint32 progress = 6;
+  repeated Pushname pushnames = 7;
+}
+
+message Pushname {
+  optional string id = 1;
+  optional string pushname = 2;
+}
+
+message Conversation {
+  required string id = 1;
+  repeated HistorySyncMsg messages = 2;
+  optional string new_jid = 3;
+  optional string old_jid = 4;
+  optional uint64 last_msg_timestamp = 5;
+  optional uint32 unread_count = 6;
+  optional bool archived = 16;
+  optional uint32 pinned = 24;
+  optional uint64 mute_end_time = 25;
+  optional string name = 26;
+}
+
+message HistorySyncMsg {
+  optional WebMessageInfo message = 1;
+  optional uint64 msg_order_id = 2;
+}
+
+message WebMessageInfo {
+  required MessageKey key = 1;
+  optional Message message = 2;
+  optional uint64 message_timestamp = 3;
+  optional Status status = 4;
+  optional string participant = 5;
+  optional string push_name = 19;
+
+  enum Status {
+    ERROR = 0;
+    PENDING = 1;
+    SERVER_ACK = 2;
+    DELIVERY_ACK = 3;
+    READ = 4;
+    PLAYED = 5;
+  }
+}

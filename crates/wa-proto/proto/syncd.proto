@@ -1,0 +1,109 @@
+syntax = "proto2";
+package wa.syncd;
+
+message SyncdVersion {
+  optional uint64 version = 1;
+}
+
+message ExitCode {
+  optional uint64 code = 1;
+  optional string text = 2;
+}
+
+message SyncdIndex {
+  optional bytes blob = 1;
+}
+
+message SyncdValue {
+  optional bytes blob = 1;
+}
+
+message KeyId {
+  optional bytes id = 1;
+}
+
+message SyncdRecord {
+  optional SyncdIndex index = 1;
+  optional SyncdValue value = 2;
+  optional KeyId key_id = 3;
+}
+
+message SyncdMutation {
+  optional SyncdOperation operation = 1;
+  optional SyncdRecord record = 2;
+
+  enum SyncdOperation {
+    SET = 0;
+    REMOVE = 1;
+  }
+}
+
+message SyncdMutations {
+  repeated SyncdMutation mutations = 1;
+}
+
+message ExternalBlobReference {
+  optional bytes media_key = 1;
+  optional string direct_path = 2;
+  optional string handle = 3;
+  optional uint64 file_size_bytes = 4;
+  optional bytes file_sha256 = 5;
+  optional bytes file_enc_sha256 = 6;
+}
+
+message SyncdSnapshot {
+  optional SyncdVersion version = 1;
+  repeated SyncdRecord records = 2;
+  optional bytes mac = 3;
+  optional KeyId key_id = 4;
+}
+
+message SyncdPatch {
+  optional SyncdVersion version = 1;
+  repeated SyncdMutation mutations = 2;
+  optional ExternalBlobReference external_mutations = 3;
+  optional bytes snapshot_mac = 4;
+  optional bytes patch_mac = 5;
+  optional KeyId key_id = 6;
+  optional ExitCode exit_code = 7;
+  optional uint32 device_index = 8;
+}
+
+message SyncActionData {
+  optional bytes index = 1;
+  optional SyncActionValue value = 2;
+  optional bytes padding = 3;
+  optional int32 version = 4;
+}
+
+message SyncActionValue {
+  optional int64 timestamp = 1;
+  optional ContactAction contact_action = 3;
+  optional MuteAction mute_action = 4;
+  optional PinAction pin_action = 5;
+  optional MarkChatAsReadAction mark_chat_as_read_action = 20;
+  optional ArchiveChatAction archive_chat_action = 24;
+}
+
+message ContactAction {
+  optional string full_name = 1;
+  optional string first_name = 2;
+  optional string lid_jid = 3;
+}
+
+message MuteAction {
+  optional bool muted = 1;
+  optional int64 mute_end_timestamp = 2;
+}
+
+message PinAction {
+  optional bool pinned = 1;
+}
+
+message ArchiveChatAction {
+  optional bool archived = 1;
+}
+
+message MarkChatAsReadAction {
+  optional bool read = 1;
+}
