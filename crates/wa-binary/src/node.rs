@@ -140,4 +140,12 @@ impl Node {
             _ => None,
         }
     }
+
+    pub fn content_str(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match &self.content {
+            NodeContent::Str(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+            NodeContent::Bytes(b) => std::str::from_utf8(b).ok().map(std::borrow::Cow::Borrowed),
+            _ => None,
+        }
+    }
 }

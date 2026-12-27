@@ -18,12 +18,9 @@ use tracing::{debug, info, warn};
 use wa_binary::Jid;
 use wa_crypto::{adv, SenderKeyState, SessionState, SignalCiphertext};
 use wa_proto::adv::AdvSignedDeviceIdentityHmac;
-use wa_proto::e2e::{
-    extended_text_message, ContextInfo, ExtendedTextMessage, Message as E2eMessage,
-    ProtocolMessage,
-};
+use wa_proto::e2e::{ContextInfo, ExtendedTextMessage, Message as E2eMessage, ProtocolMessage};
 use wa_proto::syncd::SyncdPatch;
-use wa_store::{MessageStatus, StoredDeviceIdentity, StoredMessage, WaStore};
+use wa_store::{MessageStatus, StoredMessage, WaStore};
 
 const BOUNDED_CHANNEL_CAPACITY: usize = 256;
 const MAX_DECRYPT_RETRIES: u8 = 3;
@@ -407,15 +404,15 @@ impl ClientEngine {
 
         let proto_msg = if let Some(reply_id) = reply_to {
             E2eMessage {
-                extended_text_message: Some(ExtendedTextMessage {
+                extended_text_message: Some(Box::new(ExtendedTextMessage {
                     text: Some(text.to_string()),
-                    context_info: Some(ContextInfo {
+                    context_info: Some(Box::new(ContextInfo {
                         stanza_id: Some(reply_id.to_string()),
                         remote_jid: Some(chat_jid_str.to_string()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }
         } else {

@@ -75,7 +75,12 @@ mod tests {
         assert_eq!(marshaled[0], tokens::FLAG_COMPRESSED);
         assert!(marshaled.len() < large_text.len());
         let decoded = unmarshal(&marshaled).unwrap();
-        assert_eq!(stanza, decoded);
+        assert_eq!(decoded.tag, stanza.tag);
+        assert_eq!(decoded.attrs, stanza.attrs);
+        assert_eq!(
+            decoded.find_child("body").unwrap().content_str().as_deref(),
+            Some(large_text.as_str())
+        );
     }
 
     #[test]

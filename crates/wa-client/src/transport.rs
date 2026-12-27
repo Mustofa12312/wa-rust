@@ -10,8 +10,8 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 use wa_binary::{encode_frame, marshal, unmarshal, FrameBuffer, Node, DEFAULT_PROTOCOL_CONFIG};
-use wa_crypto::{NoiseHandshake, NoiseTransport};
-use wa_store::{SignedPreKeyRecord, StoredDeviceIdentity};
+use wa_crypto::{NoiseHandshake, NoiseTransport, SignedPreKeyRecord};
+use wa_store::StoredDeviceIdentity;
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

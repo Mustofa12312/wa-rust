@@ -118,7 +118,7 @@ pub struct ContactRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppStateVersionRecord {
     pub collection: String,
     pub version: u64,

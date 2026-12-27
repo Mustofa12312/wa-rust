@@ -24,8 +24,8 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
     use wa_binary::{encode_frame, marshal, unmarshal, FrameBuffer, Jid, Node};
     use wa_crypto::{
-        adv, generate_noise_keypair, IdentityKeyPair, NoiseHandshake, PreKeyBundle, PreKeyRecord,
-        SessionState, SignalCiphertext, SignedPreKeyRecord,
+        adv, generate_noise_keypair, IdentityKeyPair, NoiseHandshake, PreKeyBundle, SessionState,
+        SignalCiphertext,
     };
     use wa_proto::adv::AdvDeviceIdentity;
     use wa_proto::e2e::Message as E2eMessage;
