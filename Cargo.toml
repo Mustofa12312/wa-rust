@@ -40,7 +40,7 @@ tracing-appender = "0.2"
 
 # Cryptography
 snow = "0.10"
-x25519-dalek = { version = "2.0", features = ["static_reuse", "zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "reusable_secrets", "zeroize"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 curve25519-dalek = "4.1"
 aes = "0.8"
