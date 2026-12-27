@@ -3,7 +3,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum CryptoError {
     #[error("noise protocol error: {0}")]
-    Noise(#[from] snow::Error),
+    Noise(String),
 
     #[error("protobuf decode error: {0}")]
     ProtoDecode(#[from] prost::DecodeError),
