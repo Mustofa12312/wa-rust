@@ -52,22 +52,22 @@ mod tests {
 
     #[test]
     fn adv_signed_device_identity_roundtrip() {
-        let dev = adv::ADVDeviceIdentity {
+        let dev = adv::AdvDeviceIdentity {
             raw_id: Some(12345),
             timestamp: Some(1700000000),
             key_index: Some(1),
             account_type: Some(adv::AdvEncryptionType::E2ee as i32),
             device_type: Some(adv::AdvEncryptionType::E2ee as i32),
         };
-        let signed = adv::ADVSignedDeviceIdentity {
+        let signed = adv::AdvSignedDeviceIdentity {
             details: Some(dev.encode_to_vec().into()),
             account_signature_key: Some(vec![7u8; 32].into()),
             account_signature: Some(vec![8u8; 64].into()),
             device_signature: Some(vec![9u8; 64].into()),
         };
         let bytes = signed.encode_to_vec();
-        let decoded = adv::ADVSignedDeviceIdentity::decode(&bytes[..]).unwrap();
-        let inner = adv::ADVDeviceIdentity::decode(decoded.details.unwrap()).unwrap();
+        let decoded = adv::AdvSignedDeviceIdentity::decode(&bytes[..]).unwrap();
+        let inner = adv::AdvDeviceIdentity::decode(decoded.details.unwrap()).unwrap();
         assert_eq!(inner.raw_id, Some(12345));
     }
 }

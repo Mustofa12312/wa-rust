@@ -30,7 +30,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use prost::Message;
     use std::io::Cursor;
-    use wa_proto::adv::ADVDeviceIdentity;
+    use wa_proto::adv::AdvDeviceIdentity;
 
     #[test]
     fn noise_xx_two_way_handshake_and_transport() {
@@ -69,7 +69,7 @@ mod tests {
         let companion_pk = companion_sk.verifying_key().to_bytes();
         let adv_secret = [33u8; 32];
 
-        let dev = ADVDeviceIdentity {
+        let dev = AdvDeviceIdentity {
             raw_id: Some(987654),
             timestamp: Some(1735300000),
             key_index: Some(1),

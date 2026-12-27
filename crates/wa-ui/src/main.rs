@@ -1,1 +1,235 @@
-fn main() {}
+mod config;
+mod notify;
+mod qr;
+mod tui;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use config::{load_or_create_config, XdgPaths};
+use qr::render_qr_unicode;
+use tracing_appender::rolling;
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tui::TuiApp;
+use wa_client::{spawn_client, ClientCommand, ClientConfig, ClientEvent, ConnectionState};
+use wa_store::{MessageStatus, StoredMessage, WaStore};
+
+#[derive(Parser)]
+#[command(
+    name = "wa-rust",
+    version,
+    about = "Native Pure Rust WhatsApp Multi-Device CLI & TUI Client"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Launch the interactive ratatui TUI (default)
+    Tui,
+    /// Pair a secondary test device via terminal QR code
+    Pair,
+    /// Show current session, storage paths, and local statistics
+    Status,
+    /// Search local messages using SQLite FTS5
+    Search {
+        query: String,
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Seed sample chats/messages locally to preview TUI navigation and pagination offline
+    Demo,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let paths = XdgPaths::resolve()?;
+    let app_cfg = load_or_create_config(&paths)?;
+
+    // Rolling local log file in ~/.local/state/wa-rust/app.log (never spam systemd-journald).
+    let file_appender = rolling::daily(&paths.state_dir, "app.log");
+    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+    let filter = EnvFilter::try_new(&app_cfg.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Commands::Tui) {
+        Commands::Tui => {
+            let client_cfg = build_client_config(&paths, &app_cfg);
+            let (handle, join) = spawn_client(client_cfg)?;
+            let mut app = TuiApp::new(handle, app_cfg.notifications_enabled, app_cfg.page_size);
+            app.run().await?;
+            let _ = join.await;
+        }
+        Commands::Pair => {
+            run_cli_pair(&paths, &app_cfg).await?;
+        }
+        Commands::Status => {
+            run_cli_status(&paths)?;
+        }
+        Commands::Search { query, limit } => {
+            let store = WaStore::open(&paths.db_path)?;
+            let hits = store.search_messages(&query, limit)?;
+            if hits.is_empty() {
+                println!("Tidak ada hasil untuk \"{query}\".");
+            } else {
+                for m in hits {
+                    println!(
+                        "[{}] {} ({}): {}",
+                        m.timestamp,
+                        m.chat_jid,
+                        m.sender_jid,
+                        m.body_text.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Commands::Demo => {
+            seed_demo_data(&paths)?;
+            println!(
+                "Data demo berhasil diisi ke {}. Jalankan `wa-rust` untuk melihat TUI.",
+                paths.db_path.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn build_client_config(paths: &XdgPaths, app_cfg: &config::AppConfig) -> ClientConfig {
+    let mut cfg = ClientConfig::with_data_dir(paths.data_dir.clone());
+    cfg.ws_url = app_cfg.ws_url.clone();
+    cfg.push_name = app_cfg.push_name.clone();
+    cfg.page_size = app_cfg.page_size;
+    cfg
+}
+
+async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<()> {
+    let client_cfg = build_client_config(paths, app_cfg);
+    let (handle, join) = spawn_client(client_cfg)?;
+    let mut rx = handle.subscribe();
+
+    if let Some(id) = handle.store().load_device_identity()? {
+        if let Some(jid) = id.jid {
+            println!("Perangkat sudah tertaut sebagai {jid}.");
+            handle.send_command(ClientCommand::Shutdown).await?;
+            let _ = join.await;
+            return Ok(());
+        }
+    }
+
+    println!("Menghubungkan ke WhatsApp server untuk pairing QR...");
+    handle.send_command(ClientCommand::StartPairing).await?;
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nDibatalkan.");
+                break;
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(ClientEvent::QrCodeUpdated(qr)) => {
+                        println!("\nPindai QR code berikut dari WhatsApp -> Perangkat Tertaut:\n");
+                        println!("{}", render_qr_unicode(&qr));
+                    }
+                    Ok(ClientEvent::Paired { jid, push_name }) => {
+                        println!("Pairing berhasil! JID: {jid} ({push_name})");
+                        break;
+                    }
+                    Ok(ClientEvent::ConnectionStateChanged(ConnectionState::Connected)) => {
+                        println!("Sesi aktif terhubung.");
+                        break;
+                    }
+                    Ok(ClientEvent::Error(e)) => {
+                        eprintln!("Error: {e}");
+                    }
+                    Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    handle.send_command(ClientCommand::Shutdown).await?;
+    let _ = join.await;
+    Ok(())
+}
+
+fn run_cli_status(paths: &XdgPaths) -> Result<()> {
+    let store = WaStore::open(&paths.db_path)?;
+    let id = store.load_device_identity()?;
+    let chats = store.list_chats(1000, true)?;
+    let prekeys = store.count_prekeys()?;
+
+    println!("wa-rust Status");
+    println!("  Config   : {}", paths.config_file.display());
+    println!("  Database : {}", paths.db_path.display());
+    println!("  Media    : {}", paths.media_dir.display());
+    println!("  Logs     : {}/app.log*", paths.state_dir.display());
+    match id {
+        Some(dev) => {
+            println!("  Paired   : {}", dev.is_paired());
+            println!("  JID      : {}", dev.jid.as_deref().unwrap_or("(belum paired)"));
+            println!("  PushName : {}", dev.push_name);
+            println!("  Reg ID   : {}", dev.registration_id);
+        }
+        None => println!("  Identity : belum diinisialisasi"),
+    }
+    println!("  Prekeys  : {prekeys}");
+    println!("  Chats    : {}", chats.len());
+    Ok(())
+}
+
+fn seed_demo_data(paths: &XdgPaths) -> Result<()> {
+    let store = WaStore::open(&paths.db_path)?;
+    let _ = store.get_or_init_device_identity("wa-rust-demo")?;
+    let base_ts = chrono::Utc::now().timestamp() - 3600;
+
+    let peer1 = "628111222333@s.whatsapp.net";
+    for i in 0..85 {
+        let from_me = i % 3 == 0;
+        let msg = StoredMessage {
+            id: format!("DEMO-1-{i:03}"),
+            chat_jid: peer1.to_string(),
+            sender_jid: if from_me {
+                "me@s.whatsapp.net".to_string()
+            } else {
+                peer1.to_string()
+            },
+            from_me,
+            timestamp: base_ts + i * 30,
+            seq: i,
+            msg_type: "text".to_string(),
+            body_text: Some(format!("Pesan uji #{i}: protokol Noise XX & Signal Double Ratchet berjalan mulus.")),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            raw_media_meta: None,
+        };
+        store.insert_message("Budi (Uji)", &msg, !from_me && i > 82)?;
+    }
+
+    let grp = "12036309876543210@g.us";
+    for i in 0..15 {
+        let msg = StoredMessage {
+            id: format!("DEMO-G-{i:03}"),
+            chat_jid: grp.to_string(),
+            sender_jid: "628555666777@s.whatsapp.net".to_string(),
+            from_me: false,
+            timestamp: base_ts + 2000 + i * 40,
+            seq: i,
+            msg_type: "text".to_string(),
+            body_text: Some(format!("Diskusi grup Rust #{i}: target RSS TUI di bawah 35 MB!")),
+            reply_to_id: None,
+            status: MessageStatus::Delivered,
+            raw_media_meta: None,
+        };
+        store.insert_message("Grup Riset Pure Rust", &msg, i == 14)?;
+    }
+
+    Ok(())
+}

@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use prost::Message;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use wa_proto::adv::{ADVDeviceIdentity, ADVSignedDeviceIdentity, ADVSignedDeviceIdentityHmac};
+use wa_proto::adv::{AdvDeviceIdentity, AdvSignedDeviceIdentity, AdvSignedDeviceIdentityHmac};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -13,9 +13,9 @@ const ADV_DEVICE_SIG_PREFIX: &[u8] = &[0x06, 0x01];
 
 /// Verifies `ADVSignedDeviceIdentityHMAC` sent by the primary phone during QR pairing.
 pub fn verify_adv_hmac(
-    signed_hmac: &ADVSignedDeviceIdentityHmac,
+    signed_hmac: &AdvSignedDeviceIdentityHmac,
     adv_secret_key: &[u8; 32],
-) -> Result<ADVSignedDeviceIdentity, CryptoError> {
+) -> Result<AdvSignedDeviceIdentity, CryptoError> {
     let details = signed_hmac
         .details
         .as_ref()
@@ -33,20 +33,20 @@ pub fn verify_adv_hmac(
         return Err(CryptoError::InvalidMac);
     }
 
-    Ok(ADVSignedDeviceIdentity::decode(details.as_ref())?)
+    Ok(AdvSignedDeviceIdentity::decode(details.as_ref())?)
 }
 
 /// Generates an `ADVSignedDeviceIdentityHMAC` (used by test harness or primary signer simulation).
 pub fn create_adv_hmac(
-    identity: &ADVSignedDeviceIdentity,
+    identity: &AdvSignedDeviceIdentity,
     adv_secret_key: &[u8; 32],
-) -> Result<ADVSignedDeviceIdentityHmac, CryptoError> {
+) -> Result<AdvSignedDeviceIdentityHmac, CryptoError> {
     let details = identity.encode_to_vec();
     let mut mac = <HmacSha256 as Mac>::new_from_slice(adv_secret_key)
         .map_err(|_| CryptoError::InvalidKeyLength { expected: 32, actual: adv_secret_key.len() })?;
     mac.update(&details);
     let tag = mac.finalize().into_bytes().to_vec();
-    Ok(ADVSignedDeviceIdentityHmac {
+    Ok(AdvSignedDeviceIdentityHmac {
         details: Some(details.into()),
         hmac: Some(tag.into()),
         account_type: Some(0),
@@ -56,9 +56,9 @@ pub fn create_adv_hmac(
 /// Signs companion `ADVDeviceIdentity` details with the companion's Ed25519 signing key
 /// (`ADV_DEVICE_SIG_PREFIX || details || account_signature_key`).
 pub fn sign_companion_device_identity(
-    signed_id: &mut ADVSignedDeviceIdentity,
+    signed_id: &mut AdvSignedDeviceIdentity,
     companion_signing_key: &SigningKey,
-) -> Result<ADVDeviceIdentity, CryptoError> {
+) -> Result<AdvDeviceIdentity, CryptoError> {
     let details = signed_id
         .details
         .as_ref()
@@ -75,14 +75,14 @@ pub fn sign_companion_device_identity(
 
     let sig: Signature = companion_signing_key.sign(&msg);
     signed_id.device_signature = Some(sig.to_bytes().to_vec().into());
-    Ok(ADVDeviceIdentity::decode(details.as_ref())?)
+    Ok(AdvDeviceIdentity::decode(details.as_ref())?)
 }
 
 /// Verifies both `account_signature` and `device_signature` on an `ADVSignedDeviceIdentity`.
 pub fn verify_signed_device_identity(
-    signed_id: &ADVSignedDeviceIdentity,
+    signed_id: &AdvSignedDeviceIdentity,
     companion_public_key: &[u8; 32],
-) -> Result<ADVDeviceIdentity, CryptoError> {
+) -> Result<AdvDeviceIdentity, CryptoError> {
     let details = signed_id
         .details
         .as_ref()
@@ -129,7 +129,7 @@ pub fn verify_signed_device_identity(
         .verify(&dev_msg, &dev_sig)
         .map_err(|_| CryptoError::InvalidSignature)?;
 
-    Ok(ADVDeviceIdentity::decode(details.as_ref())?)
+    Ok(AdvDeviceIdentity::decode(details.as_ref())?)
 }
 
 /// Helper for tests/simulations to produce primary account signature over companion ADV details.
@@ -137,7 +137,7 @@ pub fn sign_account_device_identity(
     details: &[u8],
     account_signing_key: &SigningKey,
     companion_public_key: &[u8; 32],
-) -> ADVSignedDeviceIdentity {
+) -> AdvSignedDeviceIdentity {
     let acc_pub = account_signing_key.verifying_key().to_bytes();
     let mut acc_msg = Vec::with_capacity(2 + details.len() + companion_public_key.len());
     acc_msg.extend_from_slice(ADV_ACCOUNT_SIG_PREFIX);
@@ -145,7 +145,7 @@ pub fn sign_account_device_identity(
     acc_msg.extend_from_slice(companion_public_key);
     let acc_sig = account_signing_key.sign(&acc_msg);
 
-    ADVSignedDeviceIdentity {
+    AdvSignedDeviceIdentity {
         details: Some(details.to_vec().into()),
         account_signature_key: Some(acc_pub.to_vec().into()),
         account_signature: Some(acc_sig.to_bytes().to_vec().into()),
