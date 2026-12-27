@@ -98,7 +98,6 @@ mod tests {
         let bundle = wa_crypto::PreKeyBundle {
             registration_id: bob.registration_id,
             identity_dh_pub: bob.dh.public,
-            identity_sig_pub: bob.signing_public,
             signed_prekey_id: bob_spk.id,
             signed_prekey_pub: bob_spk.keypair.public,
             signed_prekey_sig: bob_spk.signature.clone(),

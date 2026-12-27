@@ -66,7 +66,7 @@ impl WaStore {
             .query_row(
                 "SELECT noise_priv, noise_pub, identity_dh_priv, identity_dh_pub,
                         identity_sig_priv, identity_sig_pub, registration_id, adv_secret,
-                        jid, push_name, adv_signed_identity_blob, paired_at
+                        jid, lid, push_name, adv_signed_identity_blob, paired_at
                  FROM device_identity WHERE id = 1",
                 [],
                 |r| {
@@ -85,9 +85,10 @@ impl WaStore {
                         registration_id: r.get(6)?,
                         adv_secret: adv_sec.try_into().unwrap_or([0u8; 32]),
                         jid: r.get(8)?,
-                        push_name: r.get(9)?,
-                        adv_signed_identity_blob: r.get(10)?,
-                        paired_at: r.get(11)?,
+                        lid: r.get(9)?,
+                        push_name: r.get(10)?,
+                        adv_signed_identity_blob: r.get(11)?,
+                        paired_at: r.get(12)?,
                     })
                 },
             )
@@ -101,8 +102,8 @@ impl WaStore {
             "INSERT INTO device_identity (
                 id, noise_priv, noise_pub, identity_dh_priv, identity_dh_pub,
                 identity_sig_priv, identity_sig_pub, registration_id, adv_secret,
-                jid, push_name, adv_signed_identity_blob, paired_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                jid, lid, push_name, adv_signed_identity_blob, paired_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 noise_priv = excluded.noise_priv,
                 noise_pub = excluded.noise_pub,
@@ -113,6 +114,7 @@ impl WaStore {
                 registration_id = excluded.registration_id,
                 adv_secret = excluded.adv_secret,
                 jid = excluded.jid,
+                lid = excluded.lid,
                 push_name = excluded.push_name,
                 adv_signed_identity_blob = excluded.adv_signed_identity_blob,
                 paired_at = excluded.paired_at",
@@ -126,6 +128,7 @@ impl WaStore {
                 id.registration_id,
                 id.adv_secret.as_slice(),
                 id.jid,
+                id.lid,
                 id.push_name,
                 id.adv_signed_identity_blob,
                 id.paired_at,
@@ -155,11 +158,12 @@ impl WaStore {
             noise_pub,
             identity_dh_priv: signal_id.dh.private,
             identity_dh_pub: signal_id.dh.public,
-            identity_sig_priv: signal_id.signing_private,
-            identity_sig_pub: signal_id.signing_public,
+            identity_sig_priv: signal_id.dh.private,
+            identity_sig_pub: signal_id.dh.public,
             registration_id: reg_id,
             adv_secret,
             jid: None,
+            lid: None,
             push_name: push_name.to_string(),
             adv_signed_identity_blob: None,
             paired_at: None,
@@ -219,6 +223,27 @@ impl WaStore {
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM prekeys", [], |r| r.get(0))?;
         Ok(count as usize)
+    }
+
+    pub fn list_unuploaded_prekeys(&self, limit: usize) -> Result<Vec<PreKeyRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT keypair_json FROM prekeys WHERE uploaded = 0 ORDER BY id ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for j in rows {
+            out.push(serde_json::from_str(&j)?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_prekeys_uploaded(&self, up_to_id: u32) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE prekeys SET uploaded = 1 WHERE id <= ?1", [up_to_id])?;
+        Ok(())
     }
 
     pub fn ensure_prekeys(&self, min_threshold: usize, target_count: usize) -> Result<Vec<PreKeyRecord>, StoreError> {

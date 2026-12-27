@@ -1,7 +1,7 @@
 use crate::error::CryptoError;
+use crate::signal::{strip_djb_prefix, to_djb_public, xed_sign, CurveKeyPair};
 use aes::Aes256;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use prost::Message;
@@ -11,14 +11,17 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use wa_proto::e2e::{SenderKeyDistributionWire, SenderKeyMessage};
+use xeddsa::xed25519::PublicKey as XedPublicKey;
+use xeddsa::Verify;
 
 type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
+const SENDER_KEY_VERSION_BYTE: u8 = 0x33;
 const MAX_SENDER_KEY_SKIP: u32 = 2000;
 
-/// Group Sender Key state stored per `(group_jid, sender_jid)`.
+/// Group Sender Key state stored per `(group_jid, sender_jid)` using XEd25519 Curve25519 signing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SenderKeyState {
     pub key_id: u32,
@@ -33,36 +36,44 @@ impl SenderKeyState {
     /// Generates a fresh Sender Key state for sending to a group.
     pub fn generate(key_id: u32) -> Self {
         let mut chain_key = [0u8; 32];
-        let mut sig_seed = [0u8; 32];
         OsRng.fill_bytes(&mut chain_key);
-        OsRng.fill_bytes(&mut sig_seed);
-        let sk = SigningKey::from_bytes(&sig_seed);
-        let vk = sk.verifying_key();
+        let kp = CurveKeyPair::generate();
         Self {
             key_id,
             iteration: 0,
             chain_key,
-            signing_public: vk.to_bytes(),
-            signing_private: Some(sk.to_bytes()),
+            signing_public: kp.public,
+            signing_private: Some(kp.private),
             message_keys: BTreeMap::new(),
         }
     }
 
-    /// Exports a `SenderKeyDistributionWire` payload to share with group members.
+    /// Exports a `SenderKeyDistributionMessage` wire payload (`0x33 || proto`) to share with group members.
     pub fn to_distribution_bytes(&self) -> Vec<u8> {
         let msg = SenderKeyDistributionWire {
             id: Some(self.key_id),
             iteration: Some(self.iteration),
             chain_key: Some(self.chain_key.to_vec().into()),
-            signing_key: Some(self.signing_public.to_vec().into()),
+            signing_key: Some(to_djb_public(&self.signing_public).to_vec().into()),
         };
-        msg.encode_to_vec()
+        let encoded = msg.encode_to_vec();
+        let mut wire = Vec::with_capacity(1 + encoded.len());
+        wire.push(SENDER_KEY_VERSION_BYTE);
+        wire.extend_from_slice(&encoded);
+        wire
     }
 
     /// Creates or rotates a receiving `SenderKeyState` from an incoming distribution message.
     pub fn from_distribution_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let msg = SenderKeyDistributionWire::decode(bytes)?;
-        let key_id = msg.id.ok_or_else(|| CryptoError::MissingState("sender key id".into()))?;
+        let proto_bytes = if bytes.first().copied() == Some(SENDER_KEY_VERSION_BYTE) {
+            &bytes[1..]
+        } else {
+            bytes
+        };
+        let msg = SenderKeyDistributionWire::decode(proto_bytes)?;
+        let key_id = msg
+            .id
+            .ok_or_else(|| CryptoError::MissingState("sender key id".into()))?;
         let iteration = msg.iteration.unwrap_or(0);
         let chain_key: [u8; 32] = msg
             .chain_key
@@ -70,14 +81,15 @@ impl SenderKeyState {
             .ok_or_else(|| CryptoError::MissingState("sender chain_key".into()))?
             .as_ref()
             .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength { expected: 32, actual: 0 })?;
-        let signing_public: [u8; 32] = msg
-            .signing_key
-            .as_ref()
-            .ok_or_else(|| CryptoError::MissingState("sender signing_key".into()))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength { expected: 32, actual: 0 })?;
+            .map_err(|_| CryptoError::InvalidKeyLength {
+                expected: 32,
+                actual: 0,
+            })?;
+        let signing_public = strip_djb_prefix(
+            msg.signing_key
+                .as_ref()
+                .ok_or_else(|| CryptoError::MissingState("sender signing_key".into()))?,
+        )?;
 
         Ok(Self {
             key_id,
@@ -89,11 +101,11 @@ impl SenderKeyState {
         })
     }
 
-    /// Encrypts a group message and signs the serialized `SenderKeyMessage` with Ed25519.
+    /// Encrypts a group message (`0x33 || proto || 64-byte XEd25519 signature`).
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let sig_priv = self
-            .signing_private
-            .ok_or_else(|| CryptoError::MissingState("no signing private key on sender state".into()))?;
+        let sig_priv = self.signing_private.ok_or_else(|| {
+            CryptoError::MissingState("no signing private key on sender state".into())
+        })?;
         let iter = self.iteration;
         let (next_ck, seed) = advance_sender_chain(&self.chain_key);
         self.chain_key = next_ck;
@@ -110,28 +122,37 @@ impl SenderKeyState {
         };
         let encoded = skmsg.encode_to_vec();
 
-        let signing_key = SigningKey::from_bytes(&sig_priv);
-        let sig = signing_key.sign(&encoded).to_bytes();
+        let mut signed_part = Vec::with_capacity(1 + encoded.len());
+        signed_part.push(SENDER_KEY_VERSION_BYTE);
+        signed_part.extend_from_slice(&encoded);
 
-        let mut wire = Vec::with_capacity(encoded.len() + 64);
-        wire.extend_from_slice(&encoded);
+        let sig: [u8; 64] = xed_sign(&sig_priv, &signed_part);
+
+        let mut wire = Vec::with_capacity(signed_part.len() + 64);
+        wire.extend_from_slice(&signed_part);
         wire.extend_from_slice(&sig);
         Ok(wire)
     }
 
-    /// Verifies signature and decrypts an incoming group `SenderKeyMessage`.
+    /// Verifies XEd25519 signature and decrypts an incoming group `SenderKeyMessage`.
     pub fn decrypt(&mut self, wire: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if wire.len() < 64 {
+        if wire.len() < 1 + 64 {
             return Err(CryptoError::InvalidSignature);
         }
-        let (encoded, sig_bytes) = wire.split_at(wire.len() - 64);
-        let vk = VerifyingKey::from_bytes(&self.signing_public)
+        let (signed_part, sig_bytes) = wire.split_at(wire.len() - 64);
+        let sig: [u8; 64] = sig_bytes
+            .try_into()
             .map_err(|_| CryptoError::InvalidSignature)?;
-        let sig = Signature::from_slice(sig_bytes).map_err(|_| CryptoError::InvalidSignature)?;
-        vk.verify(encoded, &sig)
+        XedPublicKey(self.signing_public)
+            .verify(signed_part, &sig)
             .map_err(|_| CryptoError::InvalidSignature)?;
 
-        let skmsg = SenderKeyMessage::decode(encoded)?;
+        let proto_bytes = if signed_part[0] == SENDER_KEY_VERSION_BYTE {
+            &signed_part[1..]
+        } else {
+            return Err(CryptoError::DecryptionFailed);
+        };
+        let skmsg = SenderKeyMessage::decode(proto_bytes)?;
         let msg_key_id = skmsg.id.unwrap_or(0);
         if msg_key_id != self.key_id {
             return Err(CryptoError::MissingState(format!(

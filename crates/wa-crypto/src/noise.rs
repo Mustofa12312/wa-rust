@@ -1,10 +1,22 @@
 use crate::error::CryptoError;
 use prost::Message;
 use snow::{Builder, HandshakeState, StatelessTransportState};
+use subtle::ConstantTimeEq;
 use wa_binary::DEFAULT_PROTOCOL_CONFIG;
+use wa_proto::cert::{cert_chain, CertChain};
 use wa_proto::wa6::{handshake_message, HandshakeMessage};
+use xeddsa::xed25519::PublicKey as XedPublicKey;
+use xeddsa::Verify;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
+const WA_CERT_ISSUER_SERIAL: u32 = 0;
+
+/// WhatsApp official root Curve25519/XEdDSA public key for verifying `NoiseCertificate` chains.
+pub const WA_CERT_PUB_KEY: [u8; 32] = [
+    0x14, 0x23, 0x75, 0x57, 0x4d, 0x0a, 0x58, 0x71, 0x66, 0xaa, 0xe7, 0x1e, 0xbe, 0x51, 0x64,
+    0x37, 0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8,
+    0xee, 0x6b,
+];
 
 /// Generates a fresh X25519 static keypair for Noise XX.
 pub fn generate_noise_keypair() -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
@@ -13,8 +25,106 @@ pub fn generate_noise_keypair() -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
     Ok((kp.private, kp.public))
 }
 
-/// Separate send/recv transport cipher states with independent 64-bit counters
-/// so reading and writing over the WebSocket can run concurrently without contention.
+/// Verifies WhatsApp's `CertChain` (`WA_CERT_PUB_KEY` -> Intermediate -> Leaf -> `server_static_key`).
+pub fn verify_server_cert(
+    cert_bytes: &[u8],
+    server_static_key: &[u8],
+) -> Result<(), CryptoError> {
+    let chain = CertChain::decode(cert_bytes)?;
+    let intermediate = chain
+        .intermediate
+        .ok_or_else(|| CryptoError::MissingState("missing intermediate noise cert".into()))?;
+    let leaf = chain
+        .leaf
+        .ok_or_else(|| CryptoError::MissingState("missing leaf noise cert".into()))?;
+
+    let inter_details_raw = intermediate
+        .details
+        .as_ref()
+        .ok_or_else(|| CryptoError::MissingState("missing intermediate cert details".into()))?;
+    let inter_sig: [u8; 64] = intermediate
+        .signature
+        .as_ref()
+        .ok_or_else(|| CryptoError::MissingState("missing intermediate cert signature".into()))?
+        .as_ref()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSignature)?;
+
+    XedPublicKey(WA_CERT_PUB_KEY)
+        .verify(inter_details_raw, &inter_sig)
+        .map_err(|_| CryptoError::InvalidSignature)?;
+
+    let inter_details = cert_chain::noise_certificate::Details::decode(inter_details_raw.as_ref())?;
+    if inter_details.issuer_serial.unwrap_or(u32::MAX) != WA_CERT_ISSUER_SERIAL {
+        return Err(CryptoError::InvalidSignature);
+    }
+    check_cert_validity(inter_details.not_before, inter_details.not_after)?;
+
+    let inter_key: [u8; 32] = inter_details
+        .key
+        .as_ref()
+        .ok_or_else(|| CryptoError::MissingState("missing intermediate cert key".into()))?
+        .as_ref()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidKeyLength {
+            expected: 32,
+            actual: 0,
+        })?;
+
+    let leaf_details_raw = leaf
+        .details
+        .as_ref()
+        .ok_or_else(|| CryptoError::MissingState("missing leaf cert details".into()))?;
+    let leaf_sig: [u8; 64] = leaf
+        .signature
+        .as_ref()
+        .ok_or_else(|| CryptoError::MissingState("missing leaf cert signature".into()))?
+        .as_ref()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSignature)?;
+
+    XedPublicKey(inter_key)
+        .verify(leaf_details_raw, &leaf_sig)
+        .map_err(|_| CryptoError::InvalidSignature)?;
+
+    let leaf_details = cert_chain::noise_certificate::Details::decode(leaf_details_raw.as_ref())?;
+    if leaf_details.issuer_serial != inter_details.serial {
+        return Err(CryptoError::InvalidSignature);
+    }
+    check_cert_validity(leaf_details.not_before, leaf_details.not_after)?;
+
+    let leaf_key = leaf_details
+        .key
+        .as_ref()
+        .ok_or_else(|| CryptoError::MissingState("missing leaf cert key".into()))?;
+    if leaf_key.as_ref().ct_eq(server_static_key).unwrap_u8() != 1 {
+        return Err(CryptoError::InvalidSignature);
+    }
+
+    Ok(())
+}
+
+fn check_cert_validity(not_before: Option<u64>, not_after: Option<u64>) -> Result<(), CryptoError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(nb) = not_before
+        && nb > 0
+        && now < nb
+    {
+        return Err(CryptoError::InvalidSignature);
+    }
+    if let Some(na) = not_after
+        && na > 0
+        && now > na
+    {
+        return Err(CryptoError::InvalidSignature);
+    }
+    Ok(())
+}
+
+/// Separate send/recv transport cipher states with independent 64-bit counters.
 pub struct NoiseTransport {
     state: StatelessTransportState,
     send_nonce: u64,
@@ -30,7 +140,10 @@ impl NoiseTransport {
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut out = vec![0u8; plaintext.len() + 16];
         let len = self.state.write_message(self.send_nonce, plaintext, &mut out)?;
-        self.send_nonce = self.send_nonce.checked_add(1).ok_or(CryptoError::DecryptionFailed)?;
+        self.send_nonce = self
+            .send_nonce
+            .checked_add(1)
+            .ok_or(CryptoError::DecryptionFailed)?;
         out.truncate(len);
         Ok(out)
     }
@@ -41,7 +154,10 @@ impl NoiseTransport {
         }
         let mut out = vec![0u8; ciphertext.len()];
         let len = self.state.read_message(self.recv_nonce, ciphertext, &mut out)?;
-        self.recv_nonce = self.recv_nonce.checked_add(1).ok_or(CryptoError::DecryptionFailed)?;
+        self.recv_nonce = self
+            .recv_nonce
+            .checked_add(1)
+            .ok_or(CryptoError::DecryptionFailed)?;
         out.truncate(len);
         Ok(out)
     }
@@ -121,7 +237,6 @@ impl NoiseHandshake {
         out.truncate(len);
         self.step = 1;
 
-        // In standard Noise XX, message 2 is `e (32) || encrypted_s (32+16) || encrypted_payload`.
         let e = out[..32].to_vec();
         let s_enc = out[32..80].to_vec();
         let payload_enc = out[80..].to_vec();
@@ -138,11 +253,21 @@ impl NoiseHandshake {
         Ok(resp.encode_to_vec())
     }
 
-    /// Initiator Step 2 -> 3: processes `ServerHello` and emits `ClientFinish(ClientPayload)` + enters transport mode.
+    /// Initiator Step 2 -> 3 without strict `WACertPubKey` chain validation (for local mock tests).
     pub fn finish_client(
+        self,
+        server_hello_proto: &[u8],
+        client_payload: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>, NoiseTransport), CryptoError> {
+        self.finish_client_with_cert_check(server_hello_proto, client_payload, false)
+    }
+
+    /// Initiator Step 2 -> 3 with optional strict `WACertPubKey` Noise certificate verification.
+    pub fn finish_client_with_cert_check(
         mut self,
         server_hello_proto: &[u8],
         client_payload: &[u8],
+        verify_cert: bool,
     ) -> Result<(Vec<u8>, Vec<u8>, NoiseTransport), CryptoError> {
         assert!(self.is_initiator && self.step == 1);
         let hs = HandshakeMessage::decode(server_hello_proto)?;
@@ -165,11 +290,18 @@ impl NoiseHandshake {
         let p_len = self.state.read_message(&noise_msg2, &mut server_payload)?;
         server_payload.truncate(p_len);
 
+        let remote_static = self.state.get_remote_static().map(|s| s.to_vec());
+        if verify_cert {
+            let static_key = remote_static
+                .as_deref()
+                .ok_or_else(|| CryptoError::MissingState("missing server static key".into()))?;
+            verify_server_cert(&server_payload, static_key)?;
+        }
+
         let mut out = vec![0u8; client_payload.len() + 128];
         let len = self.state.write_message(client_payload, &mut out)?;
         out.truncate(len);
 
-        // Noise XX message 3 is `encrypted_s (32+16 = 48 bytes) || encrypted_payload`.
         let s_enc = out[..48].to_vec();
         let payload_enc = out[48..].to_vec();
 
@@ -182,7 +314,6 @@ impl NoiseHandshake {
             }),
         };
 
-        let remote_static = self.state.get_remote_static().map(|s| s.to_vec());
         let transport = self.state.into_stateless_transport_mode()?;
         Ok((
             finish_msg.encode_to_vec(),

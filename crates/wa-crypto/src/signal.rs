@@ -1,7 +1,6 @@
 use crate::error::CryptoError;
 use aes::Aes256;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use prost::Message;
@@ -13,14 +12,76 @@ use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
 use wa_proto::e2e::{PreKeySignalMessage, SignalMessage};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use xeddsa::xed25519::{PrivateKey as XedPrivateKey, PublicKey as XedPublicKey};
+use xeddsa::{Sign, Verify};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub fn xed_sign(priv_key: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    XedPrivateKey(*priv_key).sign(msg, rand10::rng())
+}
 
 type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
+pub const DJB_KEY_TYPE: u8 = 0x05;
+pub const SIGNAL_CURRENT_VERSION: u8 = 3;
+const SIGNAL_VERSION_BYTE: u8 = (SIGNAL_CURRENT_VERSION << 4) | SIGNAL_CURRENT_VERSION; // 0x33
 const MAX_SKIP: u32 = 1000;
 const MAX_SKIPPED_CACHE: usize = 2000;
+
+/// Prepends `0x05` DJB curve type byte to a 32-byte Curve25519 public key.
+pub fn to_djb_public(key32: &[u8; 32]) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    out[0] = DJB_KEY_TYPE;
+    out[1..].copy_from_slice(key32);
+    out
+}
+
+/// Strips optional `0x05` DJB prefix from a 32- or 33-byte Curve25519 public key.
+pub fn strip_djb_prefix(bytes: &[u8]) -> Result<[u8; 32], CryptoError> {
+    if bytes.len() == 33 && bytes[0] == DJB_KEY_TYPE {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes[1..]);
+        Ok(out)
+    } else if bytes.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(bytes);
+        Ok(out)
+    } else {
+        Err(CryptoError::InvalidKeyLength {
+            expected: 32,
+            actual: bytes.len(),
+        })
+    }
+}
+
+/// WhatsApp random padding (`1..=16` bytes filled with pad length) applied before Signal encryption.
+pub fn pad_wa_message(plaintext: &[u8]) -> Vec<u8> {
+    let mut r = [0u8; 1];
+    OsRng.fill_bytes(&mut r);
+    let pad_len = ((r[0] & 0x0F) + 1) as usize;
+    let mut out = Vec::with_capacity(plaintext.len() + pad_len);
+    out.extend_from_slice(plaintext);
+    out.resize(plaintext.len() + pad_len, pad_len as u8);
+    out
+}
+
+/// Strips WhatsApp Signal message padding.
+pub fn unpad_wa_message(padded: &[u8]) -> &[u8] {
+    if let Some(&last) = padded.last() {
+        let pad_len = last as usize;
+        if (1..=16).contains(&pad_len)
+            && pad_len <= padded.len()
+            && padded[padded.len() - pad_len..]
+                .iter()
+                .all(|&b| b == last)
+        {
+            return &padded[..padded.len() - pad_len];
+        }
+    }
+    padded
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CurveKeyPair {
@@ -45,38 +106,34 @@ impl CurveKeyPair {
     }
 }
 
-/// Long-term Signal identity keypair (X25519 for DH + Ed25519 for signing prekeys).
+/// Unified Curve25519 Signal Identity KeyPair (uses X25519 for DH and XEd25519 for signing,
+/// matching `libsignal` / WhatsApp Multi-Device).
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct IdentityKeyPair {
     pub dh: CurveKeyPair,
-    pub signing_private: [u8; 32],
-    pub signing_public: [u8; 32],
     pub registration_id: u32,
 }
 
 impl IdentityKeyPair {
     pub fn generate(registration_id: u32) -> Self {
-        let mut sig_seed = [0u8; 32];
-        OsRng.fill_bytes(&mut sig_seed);
-        let sk = SigningKey::from_bytes(&sig_seed);
-        let vk = sk.verifying_key();
         Self {
             dh: CurveKeyPair::generate(),
-            signing_private: sk.to_bytes(),
-            signing_public: vk.to_bytes(),
             registration_id,
         }
     }
 
     pub fn sign(&self, data: &[u8]) -> [u8; 64] {
-        let sk = SigningKey::from_bytes(&self.signing_private);
-        sk.sign(data).to_bytes()
+        xed_sign(&self.dh.private, data)
     }
 
-    pub fn verify_with_pubkey(pub_key: &[u8; 32], data: &[u8], sig: &[u8; 64]) -> Result<(), CryptoError> {
-        let vk = VerifyingKey::from_bytes(pub_key).map_err(|_| CryptoError::InvalidSignature)?;
-        let signature = Signature::from_bytes(sig);
-        vk.verify(data, &signature).map_err(|_| CryptoError::InvalidSignature)
+    pub fn verify_with_pubkey(
+        pub_key: &[u8; 32],
+        data: &[u8],
+        sig: &[u8; 64],
+    ) -> Result<(), CryptoError> {
+        XedPublicKey(*pub_key)
+            .verify(data, sig)
+            .map_err(|_| CryptoError::InvalidSignature)
     }
 }
 
@@ -106,7 +163,9 @@ pub struct SignedPreKeyRecord {
 impl SignedPreKeyRecord {
     pub fn generate(id: u32, identity: &IdentityKeyPair, timestamp: i64) -> Self {
         let keypair = CurveKeyPair::generate();
-        let signature = identity.sign(&keypair.public).to_vec();
+        // libsignal signs the 33-byte DJB-prefixed public key (`0x05 || pub`)
+        let prefixed = to_djb_public(&keypair.public);
+        let signature = identity.sign(&prefixed).to_vec();
         Self {
             id,
             keypair,
@@ -120,7 +179,6 @@ impl SignedPreKeyRecord {
 pub struct PreKeyBundle {
     pub registration_id: u32,
     pub identity_dh_pub: [u8; 32],
-    pub identity_sig_pub: [u8; 32],
     pub signed_prekey_id: u32,
     pub signed_prekey_pub: [u8; 32],
     pub signed_prekey_sig: Vec<u8>,
@@ -141,7 +199,6 @@ pub struct SessionState {
     pub prev_send_count: u32,
     pub remote_identity_pub: [u8; 32],
     pub remote_registration_id: u32,
-    /// `(ratchet_pub_hex, msg_num) -> message_key`
     pub skipped_keys: BTreeMap<(String, u32), [u8; 32]>,
 }
 
@@ -153,7 +210,7 @@ pub enum SignalCiphertext {
 
 impl SessionState {
     /// Initiates an X3DH + Double Ratchet session as Alice using Bob's `PreKeyBundle`,
-    /// and encrypts the first message as a `PreKeySignalMessage`.
+    /// producing a wire-formatted `PreKeySignalMessage` (`0x33 || proto`).
     pub fn initiate_x3dh_and_encrypt(
         local_identity: &IdentityKeyPair,
         bundle: &PreKeyBundle,
@@ -164,11 +221,8 @@ impl SessionState {
             .as_slice()
             .try_into()
             .map_err(|_| CryptoError::InvalidSignature)?;
-        IdentityKeyPair::verify_with_pubkey(
-            &bundle.identity_sig_pub,
-            &bundle.signed_prekey_pub,
-            &sig_arr,
-        )?;
+        let spk_prefixed = to_djb_public(&bundle.signed_prekey_pub);
+        IdentityKeyPair::verify_with_pubkey(&bundle.identity_dh_pub, &spk_prefixed, &sig_arr)?;
 
         let ephemeral = CurveKeyPair::generate();
         let dh1 = local_identity.dh.diffie_hellman(&bundle.signed_prekey_pub);
@@ -207,37 +261,42 @@ impl SessionState {
             registration_id: Some(local_identity.registration_id),
             pre_key_id: bundle.one_time_prekey_id,
             signed_pre_key_id: Some(bundle.signed_prekey_id),
-            base_key: Some(ephemeral.public.to_vec().into()),
-            identity_key: Some(local_identity.dh.public.to_vec().into()),
+            base_key: Some(to_djb_public(&ephemeral.public).to_vec().into()),
+            identity_key: Some(to_djb_public(&local_identity.dh.public).to_vec().into()),
             message: Some(inner_whisper.into()),
         };
 
-        Ok((session, SignalCiphertext::PreKey(pkmsg.encode_to_vec())))
+        let encoded = pkmsg.encode_to_vec();
+        let mut wire = Vec::with_capacity(1 + encoded.len());
+        wire.push(SIGNAL_VERSION_BYTE);
+        wire.extend_from_slice(&encoded);
+
+        Ok((session, SignalCiphertext::PreKey(wire)))
     }
 
-    /// Responds to an incoming `PreKeySignalMessage`, initializes Bob's Double Ratchet state,
-    /// and decrypts the enclosed message. Returns `(session, plaintext, consumed_one_time_prekey_id)`.
+    /// Responds to an incoming wire-formatted `PreKeySignalMessage` (`0x33 || proto`),
+    /// initializes Bob's Double Ratchet state, and decrypts the enclosed message.
     pub fn accept_x3dh_and_decrypt(
         local_identity: &IdentityKeyPair,
         signed_prekey: &SignedPreKeyRecord,
         one_time_prekey: Option<&PreKeyRecord>,
-        prekey_msg_bytes: &[u8],
+        prekey_wire: &[u8],
     ) -> Result<(Self, Vec<u8>, Option<u32>), CryptoError> {
-        let pkmsg = PreKeySignalMessage::decode(prekey_msg_bytes)?;
-        let alice_base_key: [u8; 32] = pkmsg
-            .base_key
-            .as_ref()
-            .ok_or_else(|| CryptoError::MissingState("missing base_key".into()))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength { expected: 32, actual: 0 })?;
-        let alice_ident_key: [u8; 32] = pkmsg
-            .identity_key
-            .as_ref()
-            .ok_or_else(|| CryptoError::MissingState("missing identity_key".into()))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength { expected: 32, actual: 0 })?;
+        let proto_bytes = strip_signal_version(prekey_wire)?;
+        let pkmsg = PreKeySignalMessage::decode(proto_bytes)?;
+
+        let alice_base_key = strip_djb_prefix(
+            pkmsg
+                .base_key
+                .as_ref()
+                .ok_or_else(|| CryptoError::MissingState("missing base_key".into()))?,
+        )?;
+        let alice_ident_key = strip_djb_prefix(
+            pkmsg
+                .identity_key
+                .as_ref()
+                .ok_or_else(|| CryptoError::MissingState("missing identity_key".into()))?,
+        )?;
         let inner = pkmsg
             .message
             .as_ref()
@@ -264,11 +323,8 @@ impl SessionState {
             skipped_keys: BTreeMap::new(),
         };
 
-        let plaintext = session.decrypt_whisper_bytes(
-            &alice_ident_key,
-            &local_identity.dh.public,
-            inner,
-        )?;
+        let plaintext =
+            session.decrypt_whisper_bytes(&alice_ident_key, &local_identity.dh.public, inner)?;
         Ok((session, plaintext, pkmsg.pre_key_id))
     }
 
@@ -316,30 +372,45 @@ impl SessionState {
         let counter = self.send_count;
         self.send_count = self.send_count.saturating_add(1);
 
-        let enc_ct = encrypt_with_mk(&mk, sender_identity, receiver_identity, plaintext)?;
+        let (cipher_key, mac_key, iv) = derive_message_keys(&mk);
+        let enc = Aes256CbcEnc::new(&cipher_key.into(), &iv.into());
+        let ciphertext = enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+
         let msg = SignalMessage {
-            ratchet_key: Some(self.dh_send.public.to_vec().into()),
+            ratchet_key: Some(to_djb_public(&self.dh_send.public).to_vec().into()),
             counter: Some(counter),
             previous_counter: Some(self.prev_send_count),
-            ciphertext: Some(enc_ct.into()),
+            ciphertext: Some(ciphertext.into()),
         };
-        Ok(msg.encode_to_vec())
+        let encoded = msg.encode_to_vec();
+
+        let mut serialized = Vec::with_capacity(1 + encoded.len() + 8);
+        serialized.push(SIGNAL_VERSION_BYTE);
+        serialized.extend_from_slice(&encoded);
+
+        let mac8 = compute_signal_mac(&mac_key, sender_identity, receiver_identity, &serialized);
+        serialized.extend_from_slice(&mac8);
+        Ok(serialized)
     }
 
     fn decrypt_whisper_bytes(
         &mut self,
         sender_identity: &[u8; 32],
         receiver_identity: &[u8; 32],
-        whisper_bytes: &[u8],
+        whisper_wire: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let msg = SignalMessage::decode(whisper_bytes)?;
-        let remote_ratchet: [u8; 32] = msg
-            .ratchet_key
-            .as_ref()
-            .ok_or_else(|| CryptoError::MissingState("missing ratchet_key".into()))?
-            .as_ref()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength { expected: 32, actual: 0 })?;
+        if whisper_wire.len() < 1 + 8 {
+            return Err(CryptoError::DecryptionFailed);
+        }
+        let (msg_with_ver, tag) = whisper_wire.split_at(whisper_wire.len() - 8);
+        let proto_bytes = strip_signal_version(msg_with_ver)?;
+        let msg = SignalMessage::decode(proto_bytes)?;
+
+        let remote_ratchet = strip_djb_prefix(
+            msg.ratchet_key
+                .as_ref()
+                .ok_or_else(|| CryptoError::MissingState("missing ratchet_key".into()))?,
+        )?;
         let counter = msg
             .counter
             .ok_or_else(|| CryptoError::MissingState("missing counter".into()))?;
@@ -349,19 +420,23 @@ impl SessionState {
             .as_ref()
             .ok_or_else(|| CryptoError::MissingState("missing ciphertext".into()))?;
 
-        // 1. Check skipped message keys for out-of-order delivery
         let rkey_hex = hex::encode(remote_ratchet);
         if let Some(mk) = self.skipped_keys.remove(&(rkey_hex.clone(), counter)) {
-            return decrypt_with_mk(&mk, sender_identity, receiver_identity, ciphertext);
+            return verify_and_decrypt_mk(
+                &mk,
+                sender_identity,
+                receiver_identity,
+                msg_with_ver,
+                tag,
+                ciphertext,
+            );
         }
 
-        // 2. If new ratchet key received, advance DH ratchet
         if self.dh_recv.as_ref() != Some(&remote_ratchet) {
             self.skip_message_keys(prev_counter)?;
             self.dh_ratchet_step(remote_ratchet);
         }
 
-        // 3. Skip any missing messages in current chain up to `counter`
         self.skip_message_keys(counter)?;
 
         let ck = self
@@ -371,7 +446,14 @@ impl SessionState {
         self.chain_key_recv = Some(next_ck);
         self.recv_count = counter + 1;
 
-        decrypt_with_mk(&mk, sender_identity, receiver_identity, ciphertext)
+        verify_and_decrypt_mk(
+            &mk,
+            sender_identity,
+            receiver_identity,
+            msg_with_ver,
+            tag,
+            ciphertext,
+        )
     }
 
     fn skip_message_keys(&mut self, until: u32) -> Result<(), CryptoError> {
@@ -392,7 +474,8 @@ impl SessionState {
                 {
                     self.skipped_keys.remove(&first_key);
                 }
-                self.skipped_keys.insert((rkey_hex.clone(), self.recv_count), mk);
+                self.skipped_keys
+                    .insert((rkey_hex.clone(), self.recv_count), mk);
                 self.recv_count += 1;
             }
             self.chain_key_recv = Some(ck);
@@ -417,6 +500,50 @@ impl SessionState {
     }
 }
 
+fn strip_signal_version(wire: &[u8]) -> Result<&[u8], CryptoError> {
+    if wire.is_empty() || (wire[0] >> 4) != SIGNAL_CURRENT_VERSION {
+        return Err(CryptoError::DecryptionFailed);
+    }
+    Ok(&wire[1..])
+}
+
+fn compute_signal_mac(
+    mac_key: &[u8; 32],
+    sender_identity: &[u8; 32],
+    receiver_identity: &[u8; 32],
+    serialized_with_version: &[u8],
+) -> [u8; 8] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(mac_key).unwrap();
+    mac.update(&to_djb_public(sender_identity));
+    mac.update(&to_djb_public(receiver_identity));
+    mac.update(serialized_with_version);
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&full[..8]);
+    out
+}
+
+fn verify_and_decrypt_mk(
+    mk: &[u8; 32],
+    sender_id: &[u8; 32],
+    receiver_id: &[u8; 32],
+    msg_with_ver: &[u8],
+    tag: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let (cipher_key, mac_key, iv) = derive_message_keys(mk);
+    let computed = compute_signal_mac(&mac_key, sender_id, receiver_id, msg_with_ver);
+    if computed.as_slice().ct_eq(tag).unwrap_u8() != 1 {
+        return Err(CryptoError::InvalidMac);
+    }
+    let dec = Aes256CbcDec::new(&cipher_key.into(), &iv.into());
+    let mut buf = ciphertext.to_vec();
+    let pt = dec
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| CryptoError::DecryptionFailed)?;
+    Ok(pt.to_vec())
+}
+
 fn x3dh_kdf(
     dh1: &[u8; 32],
     dh2: &[u8; 32],
@@ -424,7 +551,7 @@ fn x3dh_kdf(
     dh4: Option<&[u8; 32]>,
 ) -> [u8; 32] {
     let mut ikm = Vec::with_capacity(32 * 5);
-    ikm.extend_from_slice(&[0xFFu8; 32]); // Curve25519 X3DH F prefix
+    ikm.extend_from_slice(&[0xFFu8; 32]);
     ikm.extend_from_slice(dh1);
     ikm.extend_from_slice(dh2);
     ikm.extend_from_slice(dh3);
@@ -433,7 +560,8 @@ fn x3dh_kdf(
     }
     let hk = Hkdf::<Sha256>::new(Some(&[0u8; 32]), &ikm);
     let mut okm = [0u8; 32];
-    hk.expand(b"WhisperText", &mut okm).expect("32-byte HKDF expand");
+    hk.expand(b"WhisperText", &mut okm)
+        .expect("32-byte HKDF expand");
     ikm.zeroize();
     okm
 }
@@ -475,55 +603,4 @@ fn derive_message_keys(mk: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 16]) {
     iv.copy_from_slice(&okm[64..80]);
     okm.zeroize();
     (cipher_key, mac_key, iv)
-}
-
-fn encrypt_with_mk(
-    mk: &[u8; 32],
-    sender_id: &[u8; 32],
-    receiver_id: &[u8; 32],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    let (cipher_key, mac_key, iv) = derive_message_keys(mk);
-    let enc = Aes256CbcEnc::new(&cipher_key.into(), &iv.into());
-    let ciphertext = enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext);
-
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).unwrap();
-    mac.update(sender_id);
-    mac.update(receiver_id);
-    mac.update(&ciphertext);
-    let tag = mac.finalize().into_bytes();
-
-    let mut out = Vec::with_capacity(ciphertext.len() + 8);
-    out.extend_from_slice(&ciphertext);
-    out.extend_from_slice(&tag[..8]);
-    Ok(out)
-}
-
-fn decrypt_with_mk(
-    mk: &[u8; 32],
-    sender_id: &[u8; 32],
-    receiver_id: &[u8; 32],
-    payload: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    if payload.len() < 8 {
-        return Err(CryptoError::DecryptionFailed);
-    }
-    let (ciphertext, tag) = payload.split_at(payload.len() - 8);
-    let (cipher_key, mac_key, iv) = derive_message_keys(mk);
-
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).unwrap();
-    mac.update(sender_id);
-    mac.update(receiver_id);
-    mac.update(ciphertext);
-    let computed = mac.finalize().into_bytes();
-    if computed[..8].ct_eq(tag).unwrap_u8() != 1 {
-        return Err(CryptoError::InvalidMac);
-    }
-
-    let dec = Aes256CbcDec::new(&cipher_key.into(), &iv.into());
-    let mut buf = ciphertext.to_vec();
-    let pt = dec
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|_| CryptoError::DecryptionFailed)?;
-    Ok(pt.to_vec())
 }

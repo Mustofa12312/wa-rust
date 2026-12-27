@@ -14,6 +14,7 @@ pub struct ClientConfig {
     pub initial_backoff_ms: u64,
     pub max_backoff_ms: u64,
     pub page_size: usize,
+    pub verify_noise_cert: bool,
 }
 
 impl ClientConfig {
@@ -28,6 +29,7 @@ impl ClientConfig {
             initial_backoff_ms: 1000,
             max_backoff_ms: 60_000,
             page_size: 40,
+            verify_noise_cert: true,
         }
     }
 }

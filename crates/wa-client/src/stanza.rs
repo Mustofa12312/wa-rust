@@ -1,10 +1,15 @@
+use crate::error::ClientError;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use md5::{Digest, Md5};
 use prost::Message;
 use wa_binary::{Jid, Node, DEFAULT_PROTOCOL_CONFIG};
-use wa_crypto::SignedPreKeyRecord;
+use wa_crypto::{PreKeyBundle, PreKeyRecord, SignedPreKeyRecord, DJB_KEY_TYPE};
 use wa_proto::wa6::{
-    client_payload::{user_agent, web_info, ConnectReason, ConnectType, DevicePairingRegistrationData, UserAgent, WebInfo},
+    client_payload::{
+        user_agent, web_info, ConnectReason, ConnectType, DevicePairingRegistrationData,
+        UserAgent, WebInfo,
+    },
     companion_props, ClientPayload, CompanionProps,
 };
 use wa_store::StoredDeviceIdentity;
@@ -15,6 +20,9 @@ pub fn build_client_payload(
     spk: &SignedPreKeyRecord,
 ) -> ClientPayload {
     let (v1, v2, v3) = DEFAULT_PROTOCOL_CONFIG.wa_web_version;
+    let version_str = format!("{v1}.{v2}.{v3}");
+    let version_hash: [u8; 16] = Md5::digest(version_str.as_bytes()).into();
+
     let app_version = user_agent::AppVersion {
         primary: Some(v1),
         secondary: Some(v2),
@@ -26,9 +34,11 @@ pub fn build_client_payload(
     let user_agent = UserAgent {
         platform: Some(user_agent::Platform::Web as i32),
         app_version: Some(app_version),
+        mcc: Some("000".to_string()),
+        mnc: Some("000".to_string()),
         os_version: Some("0.1".to_string()),
         manufacturer: Some(String::new()),
-        device: Some("Linux".to_string()),
+        device: Some("Desktop".to_string()),
         os_build_number: Some("0.1".to_string()),
         release_channel: Some(user_agent::ReleaseChannel::Release as i32),
         locale_language_iso6391: Some("en".to_string()),
@@ -38,7 +48,7 @@ pub fn build_client_payload(
 
     let web_info = WebInfo {
         ref_token: None,
-        version: Some(format!("{v1}.{v2}.{v3}")),
+        version: Some(version_str),
         web_sub_platform: Some(web_info::WebSubPlatform::WebBrowser as i32),
         webd_payload: Some(web_info::WebdPayload {
             uses_participant_in_key: Some(true),
@@ -56,15 +66,19 @@ pub fn build_client_payload(
     };
 
     if let Some(jid_str) = &identity.jid {
-        let username = jid_str
-            .split('@')
-            .next()
-            .and_then(|u| u.split(':').next())
-            .and_then(|n| n.parse::<u64>().ok());
+        let parsed_jid: Option<Jid> = jid_str.parse().ok();
+        let username = parsed_jid
+            .as_ref()
+            .and_then(|j| j.user.parse::<u64>().ok());
+        let device = parsed_jid.as_ref().map(|j| j.device as u32);
 
         return ClientPayload {
             username,
-            passive: Some(false),
+            device,
+            passive: Some(true),
+            pull: Some(true),
+            lid_db_migrated: Some(true),
+            lc: Some(1),
             user_agent: Some(user_agent),
             web_info: Some(web_info),
             push_name: Some(identity.push_name.clone()),
@@ -77,25 +91,40 @@ pub fn build_client_payload(
     }
 
     let companion_props = CompanionProps {
-        os: Some("Ubuntu Linux".to_string()),
-        version: Some(app_version),
+        os: Some("wa-rust".to_string()),
+        version: Some(user_agent::AppVersion {
+            primary: Some(0),
+            secondary: Some(1),
+            tertiary: Some(0),
+            quaternary: None,
+            quinary: None,
+        }),
         platform_type: Some(companion_props::PlatformType::Desktop as i32),
         require_full_sync: Some(false),
         history_sync_config: Some(companion_props::HistorySyncConfig {
+            storage_quota_mb: Some(10240),
             recent_sync_days_limit: Some(30),
             inline_initial_payload_in_e2ee_msg: Some(true),
+            support_call_log_history: Some(true),
+            support_bot_user_agent_chat_history: Some(true),
+            support_cag_reactions_and_polls: Some(true),
+            support_biz_hosted_msg: Some(true),
+            support_recent_sync_chunk_message_count_tuning: Some(true),
+            support_hosted_group_msg: Some(true),
+            support_fbid_bot_chat_history: Some(true),
+            support_message_association: Some(true),
+            support_group_history: Some(true),
+            thumbnail_sync_days_limit: Some(60),
             ..Default::default()
         }),
     };
 
-    let mut reg_id_bytes = [0u8; 4];
-    reg_id_bytes.copy_from_slice(&identity.registration_id.to_be_bytes());
-    let mut spk_id_bytes = [0u8; 3];
+    let reg_id_bytes = identity.registration_id.to_be_bytes();
     let spk_be = spk.id.to_be_bytes();
-    spk_id_bytes.copy_from_slice(&spk_be[1..4]);
 
     ClientPayload {
         passive: Some(false),
+        pull: Some(false),
         user_agent: Some(user_agent),
         web_info: Some(web_info),
         push_name: Some(identity.push_name.clone()),
@@ -103,12 +132,12 @@ pub fn build_client_payload(
         connect_reason: Some(ConnectReason::UserActivated as i32),
         device_pairing_data: Some(DevicePairingRegistrationData {
             e_regid: Some(reg_id_bytes.to_vec().into()),
-            e_keytype: Some(vec![5u8].into()),
+            e_keytype: Some(vec![DJB_KEY_TYPE].into()),
             e_ident: Some(identity.identity_dh_pub.to_vec().into()),
-            e_skey_id: Some(spk_id_bytes.to_vec().into()),
+            e_skey_id: Some(spk_be[1..4].to_vec().into()),
             e_skey_val: Some(spk.keypair.public.to_vec().into()),
             e_skey_sig: Some(spk.signature.clone().into()),
-            build_hash: Some(vec![0u8; 16].into()),
+            build_hash: Some(version_hash.to_vec().into()),
             device_props: Some(companion_props.encode_to_vec().into()),
         }),
         ..Default::default()
@@ -162,8 +191,7 @@ pub fn build_receipt_node(
 }
 
 pub fn build_retry_receipt_node(to: &Jid, msg_id: &str, retry_count: u8, reg_id: u32) -> Node {
-    let mut reg_bytes = [0u8; 4];
-    reg_bytes.copy_from_slice(&reg_id.to_be_bytes());
+    let reg_bytes = reg_id.to_be_bytes();
     Node::new("receipt")
         .attr("id", msg_id)
         .attr("type", "retry")
@@ -200,23 +228,156 @@ pub fn build_encrypted_message_stanza(
         .children(vec![enc])
 }
 
+pub fn build_prekey_upload_iq(
+    id: &str,
+    identity: &StoredDeviceIdentity,
+    spk: &SignedPreKeyRecord,
+    prekeys: &[PreKeyRecord],
+) -> Node {
+    let reg_bytes = identity.registration_id.to_be_bytes();
+    let pk_nodes: Vec<Node> = prekeys
+        .iter()
+        .map(|pk| {
+            let pk_be = pk.id.to_be_bytes();
+            Node::new("key").children(vec![
+                Node::new("id").bytes(pk_be[1..4].to_vec()),
+                Node::new("value").bytes(pk.keypair.public.to_vec()),
+            ])
+        })
+        .collect();
+    let spk_be = spk.id.to_be_bytes();
+    let spk_node = Node::new("skey").children(vec![
+        Node::new("id").bytes(spk_be[1..4].to_vec()),
+        Node::new("value").bytes(spk.keypair.public.to_vec()),
+        Node::new("signature").bytes(spk.signature.clone()),
+    ]);
+
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "encrypt")
+        .attr("type", "set")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .children(vec![
+            Node::new("registration").bytes(reg_bytes.to_vec()),
+            Node::new("type").bytes(vec![DJB_KEY_TYPE]),
+            Node::new("identity").bytes(identity.identity_dh_pub.to_vec()),
+            Node::new("list").children(pk_nodes),
+            spk_node,
+        ])
+}
+
 pub fn build_prekey_query_iq(id: &str, target: &Jid) -> Node {
     Node::new("iq")
         .attr("id", id)
         .attr("xmlns", "encrypt")
         .attr("type", "get")
         .attr_jid("to", Jid::server_only("s.whatsapp.net"))
-        .children(vec![Node::new("key").children(vec![
-            Node::new("user").attr_jid("jid", target.clone()),
-        ])])
+        .children(vec![Node::new("key").children(vec![Node::new("user")
+            .attr_jid("jid", target.clone())
+            .attr("reason", "identity")])])
 }
 
-pub fn build_pair_success_ack(iq_id: &str, signed_identity_blob: Vec<u8>) -> Node {
+/// Parses `<iq type="result"><list><user jid="...">...</user></list></iq>` into a `PreKeyBundle`.
+pub fn parse_prekey_bundle_response(resp: &Node) -> Result<PreKeyBundle, ClientError> {
+    let list = resp
+        .find_child("list")
+        .ok_or_else(|| ClientError::Protocol("prekey response missing <list>".into()))?;
+    let user = list
+        .find_child("user")
+        .ok_or_else(|| ClientError::Protocol("prekey response missing <user>".into()))?;
+    if let Some(err) = user.find_child("error") {
+        return Err(ClientError::Protocol(format!(
+            "prekey query error: {:?}",
+            err.get_attr_str("text")
+        )));
+    }
+
+    let reg_bytes = user
+        .find_child("registration")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <registration>".into()))?;
+    if reg_bytes.len() != 4 {
+        return Err(ClientError::Protocol("invalid <registration> length".into()));
+    }
+    let registration_id = u32::from_be_bytes(reg_bytes.try_into().unwrap());
+
+    let keys_node = user.find_child("keys").unwrap_or(user);
+    let ident_bytes = keys_node
+        .find_child("identity")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <identity>".into()))?;
+    let identity_dh_pub: [u8; 32] = ident_bytes
+        .try_into()
+        .map_err(|_| ClientError::Protocol("invalid <identity> length".into()))?;
+
+    let skey = keys_node
+        .find_child("skey")
+        .ok_or_else(|| ClientError::Protocol("missing <skey>".into()))?;
+    let skey_id_bytes = skey
+        .find_child("id")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <skey>/<id>".into()))?;
+    let signed_prekey_id = parse_3_or_4_byte_id(skey_id_bytes)?;
+    let signed_prekey_pub: [u8; 32] = skey
+        .find_child("value")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <skey>/<value>".into()))?
+        .try_into()
+        .map_err(|_| ClientError::Protocol("invalid <skey>/<value> length".into()))?;
+    let signed_prekey_sig = skey
+        .find_child("signature")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <skey>/<signature>".into()))?
+        .to_vec();
+
+    let (one_time_prekey_id, one_time_prekey_pub) = if let Some(key_node) = keys_node.find_child("key") {
+        let kid_bytes = key_node
+            .find_child("id")
+            .and_then(|n| n.content_bytes())
+            .ok_or_else(|| ClientError::Protocol("missing <key>/<id>".into()))?;
+        let kid = parse_3_or_4_byte_id(kid_bytes)?;
+        let kval: [u8; 32] = key_node
+            .find_child("value")
+            .and_then(|n| n.content_bytes())
+            .ok_or_else(|| ClientError::Protocol("missing <key>/<value>".into()))?
+            .try_into()
+            .map_err(|_| ClientError::Protocol("invalid <key>/<value> length".into()))?;
+        (Some(kid), Some(kval))
+    } else {
+        (None, None)
+    };
+
+    Ok(PreKeyBundle {
+        registration_id,
+        identity_dh_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_sig,
+        one_time_prekey_id,
+        one_time_prekey_pub,
+    })
+}
+
+fn parse_3_or_4_byte_id(bytes: &[u8]) -> Result<u32, ClientError> {
+    match bytes.len() {
+        3 => Ok(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])),
+        4 => Ok(u32::from_be_bytes(bytes.try_into().unwrap())),
+        _ => Err(ClientError::Protocol("invalid prekey id byte length".into())),
+    }
+}
+
+pub fn build_pair_success_ack(
+    iq_id: &str,
+    self_signed_identity_blob: Vec<u8>,
+    key_index: u32,
+) -> Node {
     Node::new("iq")
         .attr("id", iq_id)
         .attr("type", "result")
         .attr_jid("to", Jid::server_only("s.whatsapp.net"))
         .children(vec![Node::new("pair-device-sign").children(vec![
-            Node::new("device-identity").bytes(signed_identity_blob),
+            Node::new("device-identity")
+                .attr("key-index", key_index.to_string())
+                .bytes(self_signed_identity_blob),
         ])])
 }

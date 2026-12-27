@@ -11,6 +11,7 @@ pub struct StoredDeviceIdentity {
     pub registration_id: u32,
     pub adv_secret: [u8; 32],
     pub jid: Option<String>,
+    pub lid: Option<String>,
     pub push_name: String,
     pub adv_signed_identity_blob: Option<Vec<u8>>,
     pub paired_at: Option<i64>,
@@ -23,8 +24,6 @@ impl StoredDeviceIdentity {
                 private: self.identity_dh_priv,
                 public: self.identity_dh_pub,
             },
-            signing_private: self.identity_sig_priv,
-            signing_public: self.identity_sig_pub,
             registration_id: self.registration_id,
         }
     }

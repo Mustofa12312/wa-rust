@@ -16,7 +16,6 @@ pub use types::{ClientCommand, ClientConfig, ClientEvent, ConnectionState, UiMes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
     use futures_util::{SinkExt, StreamExt};
     use prost::Message as ProstMessage;
     use std::io::Cursor;
@@ -26,8 +25,8 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
     use wa_binary::{encode_frame, marshal, unmarshal, FrameBuffer, Jid, Node};
     use wa_crypto::{
-        adv, encrypt_media_stream, generate_noise_keypair, IdentityKeyPair, MediaType,
-        NoiseHandshake, PreKeyBundle, SessionState, SignalCiphertext,
+        adv, encrypt_media_stream, generate_noise_keypair, CurveKeyPair, IdentityKeyPair,
+        MediaType, NoiseHandshake, PreKeyBundle, SessionState, SignalCiphertext,
     };
     use wa_proto::adv::AdvDeviceIdentity;
     use wa_proto::e2e::Message as E2eMessage;
@@ -38,7 +37,7 @@ mod tests {
     use wa_store::MessageStatus;
 
     #[tokio::test]
-    async fn full_mock_e2e_pairing_reconnect_and_encrypted_chat() {
+    async fn full_mock_e2e_pairing_515_reconnect_and_encrypted_chat() {
         let dir = std::env::temp_dir().join(format!("wa_client_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -50,9 +49,9 @@ mod tests {
         let peer_id_srv = peer_id.clone();
 
         let server = tokio::spawn(async move {
-            let account_sk = SigningKey::from_bytes(&[55u8; 32]);
+            let account_kp = CurveKeyPair::generate();
 
-            // Conn 1: Pair & drop
+            // Conn 1: Pair -> send stream:error 515 (real WhatsApp post-pairing flow)
             let (s1, _) = listener.accept().await.unwrap();
             let mut ws1 = accept_async(s1).await.unwrap();
             let mut fb1 = FrameBuffer::new();
@@ -90,7 +89,6 @@ mod tests {
             .await
             .unwrap();
 
-            // Consume ack
             let ack_pkt = match ws1.next().await.unwrap().unwrap() {
                 WsMessage::Binary(b) => b,
                 _ => unreachable!(),
@@ -99,19 +97,19 @@ mod tests {
             let ack_raw = fb1.next_frame().unwrap().unwrap();
             let _ = unmarshal(&tr1.decrypt(&ack_raw).unwrap()).unwrap();
 
-            // Wait for "phone" to scan QR
-            let (adv_secret, companion_sig_pub, bundle) = qr_rx.await.unwrap();
+            let (adv_secret, companion_pub, bundle) = qr_rx.await.unwrap();
             let dev_details = AdvDeviceIdentity {
                 raw_id: Some(77),
                 timestamp: Some(1735300000),
-                key_index: Some(1),
+                key_index: Some(2),
                 account_type: Some(0),
                 device_type: Some(0),
             };
             let signed_id = adv::sign_account_device_identity(
                 &dev_details.encode_to_vec(),
-                &account_sk,
-                &companion_sig_pub,
+                &account_kp.private,
+                &account_kp.public,
+                &companion_pub,
             );
             let hmac_msg = adv::create_adv_hmac(&signed_id, &adv_secret).unwrap();
 
@@ -119,7 +117,9 @@ mod tests {
                 .attr("id", "P2")
                 .attr("type", "set")
                 .children(vec![Node::new("pair-success").children(vec![
-                    Node::new("device").attr("jid", "628111000111:1@s.whatsapp.net"),
+                    Node::new("device")
+                        .attr("jid", "628111000111:1@s.whatsapp.net")
+                        .attr("lid", "100200300:1@lid"),
                     Node::new("device-identity").bytes(hmac_msg.encode_to_vec()),
                 ])]);
             ws1.send(WsMessage::Binary(
@@ -141,10 +141,17 @@ mod tests {
             let p2_node = unmarshal(&tr1.decrypt(&p2_raw).unwrap()).unwrap();
             assert_eq!(p2_node.get_attr_str("id").as_deref(), Some("P2"));
 
-            // Drop connection 1 abruptly to trigger automatic reconnect!
+            // Send real WA 515 stream error requiring immediate login reconnect
+            let err515 = Node::new("stream:error").attr("code", "515");
+            ws1.send(WsMessage::Binary(
+                encode_frame(&tr1.encrypt(&marshal(&err515, false).unwrap()).unwrap(), None)
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
             drop(ws1);
 
-            // Conn 2: Automatic reconnect (ClientPayload MUST resume with username!)
+            // Conn 2: Immediate reconnect with username + device == 1
             let (s2, _) = listener.accept().await.unwrap();
             let mut ws2 = accept_async(s2).await.unwrap();
             let mut fb2 = FrameBuffer::new();
@@ -168,6 +175,16 @@ mod tests {
             let (cp2_bytes, mut tr2) = hs2.complete_server(&cf2).unwrap();
             let cp2 = wa_proto::wa6::ClientPayload::decode(cp2_bytes.as_slice()).unwrap();
             assert_eq!(cp2.username, Some(628111000111));
+            assert_eq!(cp2.device, Some(1));
+
+            // Send <success/> and expect client to upload prekeys
+            let succ = Node::new("success");
+            ws2.send(WsMessage::Binary(
+                encode_frame(&tr2.encrypt(&marshal(&succ, false).unwrap()).unwrap(), None)
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
 
             // Deliver E2EE PreKeySignalMessage from peer to companion
             let e2e = E2eMessage {
@@ -200,10 +217,10 @@ mod tests {
             .await
             .unwrap();
 
-            // Expect receipt ACK from client, then wait for outgoing reply from client
+            let mut got_prekey_upload = false;
             let mut got_receipt = false;
             let mut got_reply_text = None;
-            while !got_receipt || got_reply_text.is_none() {
+            while !got_prekey_upload || !got_receipt || got_reply_text.is_none() {
                 let pkt = match ws2.next().await.unwrap().unwrap() {
                     WsMessage::Binary(b) => b,
                     _ => continue,
@@ -211,7 +228,21 @@ mod tests {
                 fb2.push(&pkt);
                 while let Some(raw) = fb2.next_frame().unwrap() {
                     let node = unmarshal(&tr2.decrypt(&raw).unwrap()).unwrap();
-                    if node.tag == "receipt"
+                    if node.tag == "iq"
+                        && node.get_attr_str("xmlns").as_deref() == Some("encrypt")
+                        && node.get_attr_str("type").as_deref() == Some("set")
+                    {
+                        got_prekey_upload = true;
+                        let ok = Node::new("iq")
+                            .attr("id", node.get_attr_str("id").unwrap())
+                            .attr("type", "result");
+                        ws2.send(WsMessage::Binary(
+                            encode_frame(&tr2.encrypt(&marshal(&ok, false).unwrap()).unwrap(), None)
+                                .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    } else if node.tag == "receipt"
                         && node.get_attr_str("id").as_deref() == Some("IN-MSG-1")
                     {
                         got_receipt = true;
@@ -220,7 +251,8 @@ mod tests {
                         let pt = peer_sess
                             .decrypt(&peer_id_srv.dh.public, enc.content_bytes().unwrap())
                             .unwrap();
-                        let dec_msg = E2eMessage::decode(pt.as_slice()).unwrap();
+                        let unpadded = wa_crypto::unpad_wa_message(&pt);
+                        let dec_msg = E2eMessage::decode(unpadded).unwrap();
                         got_reply_text = dec_msg.conversation;
                         let ack = Node::new("ack")
                             .attr("id", node.get_attr_str("id").unwrap())
@@ -234,6 +266,7 @@ mod tests {
                     }
                 }
             }
+            assert!(got_prekey_upload);
             assert!(got_receipt);
             assert_eq!(got_reply_text.as_deref(), Some("Balasan dari wa-rust!"));
         });
@@ -243,6 +276,7 @@ mod tests {
         cfg.keepalive_interval_secs = 30;
         cfg.initial_backoff_ms = 50;
         cfg.max_backoff_ms = 100;
+        cfg.verify_noise_cert = false; // mock server uses dummy cert payload
 
         let (handle, join) = spawn_client(cfg).unwrap();
         let mut rx = handle.subscribe();
@@ -271,14 +305,13 @@ mod tests {
                             let bundle = PreKeyBundle {
                                 registration_id: id.registration_id,
                                 identity_dh_pub: id.identity_dh_pub,
-                                identity_sig_pub: id.identity_sig_pub,
                                 signed_prekey_id: spk.id,
                                 signed_prekey_pub: spk.keypair.public,
                                 signed_prekey_sig: spk.signature,
                                 one_time_prekey_id: Some(opk.id),
                                 one_time_prekey_pub: Some(opk.keypair.public),
                             };
-                            let _ = tx.send((adv_sec, id.identity_sig_pub, bundle));
+                            let _ = tx.send((adv_sec, id.identity_dh_pub, bundle));
                         }
                     }
                     ClientEvent::MessageReceived(m) if !m.from_me => {
@@ -324,7 +357,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = wa_store::WaStore::open(&dir.join("wa.db")).unwrap();
 
-        // 1. Test App State Sync patch (Contact + Pin)
         let contact_jid = "628123000999@s.whatsapp.net";
         store
             .insert_message(
@@ -383,7 +415,6 @@ mod tests {
         assert_eq!(chats[0].title, "Siti Nurhaliza");
         assert!(chats[0].pinned);
 
-        // 2. Test Streaming HTTP Media Download + Decryption
         let media_key = [0x7Bu8; 32];
         let sample_img = vec![0x89u8; 32_768];
         let mut enc_buf = Vec::new();
@@ -431,6 +462,38 @@ mod tests {
         assert_eq!(disk_bytes, sample_img);
         assert!(store.get_media_meta("IMG-TEST-1").unwrap().is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real live protocol verification against `wss://web.whatsapp.com/ws/chat`:
+    /// Performs `WA\x06\x03` + `Noise_XX_25519_AESGCM_SHA256` + `WACertPubKey` chain verification
+    /// + `ClientPayload` + receives the real `pair-device` QR `<ref>` from Meta's servers.
+    #[tokio::test]
+    #[ignore = "connects over internet to wss://web.whatsapp.com/ws/chat"]
+    async fn live_whatsapp_noise_handshake_and_qr_ref() {
+        let dir = std::env::temp_dir().join(format!("wa_live_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = ClientConfig::with_data_dir(dir.clone());
+        let (handle, join) = spawn_client(cfg).unwrap();
+        let mut rx = handle.subscribe();
+
+        handle.send_command(ClientCommand::StartPairing).await.unwrap();
+        let qr = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    ClientEvent::QrCodeUpdated(q) => return Ok::<String, ClientError>(q),
+                    ClientEvent::Error(e) => return Err(e),
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for live QR ref from WhatsApp server")
+        .expect("live handshake failed");
+
+        assert!(qr.contains(','));
+        handle.send_command(ClientCommand::Shutdown).await.unwrap();
+        let _ = join.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

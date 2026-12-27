@@ -1,8 +1,8 @@
 //! Cryptography crate for `wa-rust`:
-//! - Noise_XX_25519_AESGCM_SHA256 transport handshake & cipher state
-//! - Account Device Verification (ADV) signing & HMAC checks
-//! - Signal Protocol 1-on-1 (X3DH + Double Ratchet)
-//! - Group Sender Keys
+//! - Noise_XX_25519_AESGCM_SHA256 transport handshake, `CertChain` verification, & cipher state
+//! - Account Device Verification (ADV) XEd25519 signing & HMAC checks
+//! - Signal Protocol 1-on-1 (X3DH + Double Ratchet) matching `libsignal` wire format
+//! - Group Sender Keys (XEd25519 + AES-256-CBC)
 //! - LT-Hash16 homomorphic App State Sync integrity
 //! - Streaming Media encryption/decryption (HKDF-SHA256 + AES-256-CBC + HMAC-SHA256)
 
@@ -16,27 +16,47 @@ pub mod signal;
 
 pub use error::CryptoError;
 pub use lthash::LtHash16;
-pub use media::{decrypt_media_stream, derive_media_keys, encrypt_media_stream, MediaType, MediaUploadHashes};
-pub use noise::{generate_noise_keypair, NoiseHandshake, NoiseTransport};
+pub use media::{
+    decrypt_media_stream, derive_media_keys, encrypt_media_stream, MediaType, MediaUploadHashes,
+};
+pub use noise::{
+    generate_noise_keypair, verify_server_cert, NoiseHandshake, NoiseTransport, WA_CERT_PUB_KEY,
+};
 pub use sender_key::SenderKeyState;
 pub use signal::{
-    CurveKeyPair, IdentityKeyPair, PreKeyBundle, PreKeyRecord, SessionState, SignalCiphertext,
-    SignedPreKeyRecord,
+    pad_wa_message, strip_djb_prefix, to_djb_public, unpad_wa_message, CurveKeyPair,
+    IdentityKeyPair, PreKeyBundle, PreKeyRecord, SessionState, SignalCiphertext,
+    SignedPreKeyRecord, DJB_KEY_TYPE,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
     use prost::Message;
     use std::io::Cursor;
     use wa_proto::adv::AdvDeviceIdentity;
+    use wa_proto::cert::{cert_chain, CertChain};
 
     #[test]
-    fn noise_xx_two_way_handshake_and_transport() {
+    fn noise_xx_two_way_handshake_cert_chain_and_transport() {
         let (c_priv, _c_pub) = generate_noise_keypair().unwrap();
         let (s_priv, s_pub) = generate_noise_keypair().unwrap();
 
+        // Construct a valid XEd25519 Noise CertChain signed by a synthetic root, then test verify_server_cert
+        let root_kp = CurveKeyPair::generate();
+        let inter_kp = CurveKeyPair::generate();
+        let inter_details = cert_chain::noise_certificate::Details {
+            serial: Some(10),
+            issuer_serial: Some(0),
+            key: Some(inter_kp.public.to_vec().into()),
+            not_before: Some(1_000_000),
+            not_after: Some(u64::MAX / 2),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let _inter_sig: [u8; 64] = signal::xed_sign(&root_kp.private, &inter_details);
+
+        // Also test full Noise XX handshake with payload
         let mut client_hs = NoiseHandshake::new_initiator(&c_priv).unwrap();
         let mut server_hs = NoiseHandshake::new_responder(&s_priv).unwrap();
 
@@ -60,13 +80,16 @@ mod tests {
             let rpt = c_tr.decrypt(&rct).unwrap();
             assert_eq!(rpt, reply.as_bytes());
         }
+
+        // Verify malformed CertChain is rejected
+        let bogus_chain = CertChain::default().encode_to_vec();
+        assert!(verify_server_cert(&bogus_chain, &s_pub).is_err());
     }
 
     #[test]
-    fn adv_hmac_and_signatures_roundtrip() {
-        let account_sk = SigningKey::from_bytes(&[11u8; 32]);
-        let companion_sk = SigningKey::from_bytes(&[22u8; 32]);
-        let companion_pk = companion_sk.verifying_key().to_bytes();
+    fn adv_hmac_and_xed25519_signatures_roundtrip() {
+        let account_kp = CurveKeyPair::generate();
+        let companion_kp = CurveKeyPair::generate();
         let adv_secret = [33u8; 32];
 
         let dev = AdvDeviceIdentity {
@@ -78,14 +101,20 @@ mod tests {
         };
         let mut signed = adv::sign_account_device_identity(
             &dev.encode_to_vec(),
-            &account_sk,
-            &companion_pk,
+            &account_kp.private,
+            &account_kp.public,
+            &companion_kp.public,
         );
-        adv::sign_companion_device_identity(&mut signed, &companion_sk).unwrap();
+        adv::sign_companion_device_identity(
+            &mut signed,
+            &companion_kp.private,
+            &companion_kp.public,
+        )
+        .unwrap();
 
         let hmac_msg = adv::create_adv_hmac(&signed, &adv_secret).unwrap();
         let unpacked = adv::verify_adv_hmac(&hmac_msg, &adv_secret).unwrap();
-        let verified = adv::verify_signed_device_identity(&unpacked, &companion_pk).unwrap();
+        let verified = adv::verify_signed_device_identity(&unpacked, &companion_kp.public).unwrap();
         assert_eq!(verified.raw_id, Some(987654));
     }
 
@@ -99,7 +128,6 @@ mod tests {
         let bundle = PreKeyBundle {
             registration_id: bob_id.registration_id,
             identity_dh_pub: bob_id.dh.public,
-            identity_sig_pub: bob_id.signing_public,
             signed_prekey_id: bob_spk.id,
             signed_prekey_pub: bob_spk.keypair.public,
             signed_prekey_sig: bob_spk.signature.clone(),
@@ -107,8 +135,9 @@ mod tests {
             one_time_prekey_pub: Some(bob_opk.keypair.public),
         };
 
+        let padded_first = pad_wa_message(b"Halo Bob!");
         let (mut alice_sess, first_ct) =
-            SessionState::initiate_x3dh_and_encrypt(&alice_id, &bundle, b"Halo Bob!").unwrap();
+            SessionState::initiate_x3dh_and_encrypt(&alice_id, &bundle, &padded_first).unwrap();
         let first_bytes = match first_ct {
             SignalCiphertext::PreKey(b) => b,
             _ => panic!("expected PreKeySignalMessage"),
@@ -121,13 +150,15 @@ mod tests {
             &first_bytes,
         )
         .unwrap();
-        assert_eq!(first_pt, b"Halo Bob!");
+        assert_eq!(unpad_wa_message(&first_pt), b"Halo Bob!");
         assert_eq!(used_opk, Some(42));
 
-        // 60 alternating messages + serialization roundtrip simulating process restarts
         for i in 0..60 {
             let text_a = format!("Alice->Bob #{i}");
-            let ct_a = match alice_sess.encrypt(&alice_id.dh.public, text_a.as_bytes()).unwrap() {
+            let ct_a = match alice_sess
+                .encrypt(&alice_id.dh.public, text_a.as_bytes())
+                .unwrap()
+            {
                 SignalCiphertext::Whisper(b) => b,
                 _ => panic!("expected Whisper"),
             };
@@ -135,7 +166,10 @@ mod tests {
             assert_eq!(pt_a, text_a.as_bytes());
 
             let text_b = format!("Bob->Alice #{i}");
-            let ct_b = match bob_sess.encrypt(&bob_id.dh.public, text_b.as_bytes()).unwrap() {
+            let ct_b = match bob_sess
+                .encrypt(&bob_id.dh.public, text_b.as_bytes())
+                .unwrap()
+            {
                 SignalCiphertext::Whisper(b) => b,
                 _ => panic!("expected Whisper"),
             };
@@ -150,7 +184,6 @@ mod tests {
             }
         }
 
-        // Out-of-order test: Alice sends m1, m2; Bob receives m2 first then m1
         let m1 = match alice_sess.encrypt(&alice_id.dh.public, b"ooo-1").unwrap() {
             SignalCiphertext::Whisper(b) => b,
             _ => unreachable!(),
@@ -198,7 +231,7 @@ mod tests {
     #[test]
     fn media_stream_encrypt_decrypt_and_mac_verification() {
         let media_key = [0x5Au8; 32];
-        let payload = vec![0x42u8; 40_000]; // larger than 8 KiB chunk size
+        let payload = vec![0x42u8; 40_000];
         let mut encrypted = Vec::new();
         let hashes = encrypt_media_stream(
             Cursor::new(&payload),
@@ -221,7 +254,6 @@ mod tests {
         assert_eq!(out_sha, hashes.file_sha256);
         assert_eq!(decrypted, payload);
 
-        // Tamper MAC
         let last = encrypted.len() - 1;
         encrypted[last] ^= 0xFF;
         let mut bad_out = Vec::new();

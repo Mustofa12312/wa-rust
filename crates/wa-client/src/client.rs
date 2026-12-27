@@ -2,23 +2,27 @@ use crate::error::ClientError;
 use crate::media_client::{download_and_decrypt_media, MediaDownloadSpec};
 use crate::stanza::{
     build_encrypted_message_stanza, build_pair_success_ack, build_ping_iq, build_pong_iq,
-    build_receipt_node, build_retry_receipt_node, format_qr_payload,
+    build_prekey_query_iq, build_prekey_upload_iq, build_receipt_node, build_retry_receipt_node,
+    format_qr_payload, parse_prekey_bundle_response,
 };
 use crate::sync::apply_syncd_patch;
 use crate::transport::WaTransport;
 use crate::types::{ClientCommand, ClientConfig, ClientEvent, ConnectionState, UiMessage};
-use ed25519_dalek::SigningKey;
 use prost::Message as ProstMessage;
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
-use wa_binary::Jid;
-use wa_crypto::{adv, SenderKeyState, SessionState, SignalCiphertext};
-use wa_proto::adv::AdvSignedDeviceIdentityHmac;
-use wa_proto::e2e::{ContextInfo, ExtendedTextMessage, Message as E2eMessage, ProtocolMessage};
+use wa_binary::{Jid, Node};
+use wa_crypto::{
+    adv, pad_wa_message, unpad_wa_message, SenderKeyState, SessionState, SignalCiphertext,
+};
+use wa_proto::adv::{AdvEncryptionType, AdvSignedDeviceIdentityHmac};
+use wa_proto::e2e::{
+    ContextInfo, ExtendedTextMessage, Message as E2eMessage, ProtocolMessage,
+};
 use wa_proto::syncd::SyncdPatch;
 use wa_store::{MessageStatus, StoredMessage, WaStore};
 
@@ -74,6 +78,12 @@ pub fn spawn_client(
     Ok((handle, join))
 }
 
+enum SessionLoopOutcome {
+    Disconnect,
+    ReconnectWithBackoff,
+    ImmediateReconnect,
+}
+
 struct ClientEngine {
     config: ClientConfig,
     store: WaStore,
@@ -82,6 +92,7 @@ struct ClientEngine {
     event_tx: broadcast::Sender<ClientEvent>,
     msg_counter: AtomicU64,
     retry_counts: HashMap<String, u8>,
+    pending_iqs: HashMap<String, oneshot::Sender<Node>>,
 }
 
 impl ClientEngine {
@@ -103,6 +114,7 @@ impl ClientEngine {
             event_tx,
             msg_counter: AtomicU64::new(1),
             retry_counts: HashMap::new(),
+            pending_iqs: HashMap::new(),
         }
     }
 
@@ -117,7 +129,9 @@ impl ClientEngine {
     }
 
     async fn run(&mut self) {
-        self.emit(ClientEvent::ConnectionStateChanged(ConnectionState::Disconnected));
+        self.emit(ClientEvent::ConnectionStateChanged(
+            ConnectionState::Disconnected,
+        ));
         if let Ok(chats) = self.store.list_chats(100, false) {
             self.emit(ClientEvent::ChatListUpdated(chats));
         }
@@ -140,7 +154,9 @@ impl ClientEngine {
                 continue;
             }
 
-            self.emit(ClientEvent::ConnectionStateChanged(ConnectionState::Connecting));
+            self.emit(ClientEvent::ConnectionStateChanged(
+                ConnectionState::Connecting,
+            ));
             let identity = match self.store.get_or_init_device_identity(&self.config.push_name) {
                 Ok(id) => id,
                 Err(e) => {
@@ -165,7 +181,9 @@ impl ClientEngine {
                 }
             };
 
-            self.emit(ClientEvent::ConnectionStateChanged(ConnectionState::Handshaking));
+            self.emit(ClientEvent::ConnectionStateChanged(
+                ConnectionState::Handshaking,
+            ));
             match WaTransport::connect_and_handshake(&self.config, &identity, &spk).await {
                 Ok(mut transport) => {
                     attempt = 0;
@@ -176,14 +194,23 @@ impl ClientEngine {
                     };
                     self.emit(ClientEvent::ConnectionStateChanged(init_state));
 
-                    let stay_connected = self.run_connected_session(&mut transport).await;
+                    let outcome = self.run_connected_session(&mut transport).await;
                     transport.close().await;
-                    if !stay_connected {
-                        want_connected = false;
-                        self.emit(ClientEvent::ConnectionStateChanged(
-                            ConnectionState::Disconnected,
-                        ));
-                        continue;
+                    self.pending_iqs.clear();
+
+                    match outcome {
+                        SessionLoopOutcome::Disconnect => {
+                            want_connected = false;
+                            self.emit(ClientEvent::ConnectionStateChanged(
+                                ConnectionState::Disconnected,
+                            ));
+                            continue;
+                        }
+                        SessionLoopOutcome::ImmediateReconnect => {
+                            info!("performing immediate post-pairing reconnect (515)");
+                            continue;
+                        }
+                        SessionLoopOutcome::ReconnectWithBackoff => {}
                     }
                 }
                 Err(e) => {
@@ -224,12 +251,10 @@ impl ClientEngine {
         }
     }
 
-    /// Runs the active transport select loop. Returns `true` if reconnect should be attempted,
-    /// `false` if user explicitly disconnected or shut down.
-    async fn run_connected_session(&mut self, transport: &mut WaTransport) -> bool {
+    async fn run_connected_session(&mut self, transport: &mut WaTransport) -> SessionLoopOutcome {
         let mut keepalive =
             tokio::time::interval(Duration::from_secs(self.config.keepalive_interval_secs));
-        keepalive.tick().await; // skip immediate first tick
+        keepalive.tick().await;
 
         loop {
             tokio::select! {
@@ -238,12 +263,24 @@ impl ClientEngine {
                     let ping = build_ping_iq(&ping_id);
                     if let Err(e) = transport.send_node(&ping).await {
                         warn!("keepalive ping failed: {e}");
-                        return true;
+                        return SessionLoopOutcome::ReconnectWithBackoff;
                     }
                 }
                 res = transport.recv_node() => {
                     match res {
                         Ok(Some(node)) => {
+                            if node.tag == "stream:error" {
+                                let code = node.get_attr_str("code").unwrap_or_default();
+                                if code == "515" {
+                                    return SessionLoopOutcome::ImmediateReconnect;
+                                }
+                                if code == "401" {
+                                    self.emit(ClientEvent::Error(ClientError::Protocol("device logged out (401)".into())));
+                                    return SessionLoopOutcome::Disconnect;
+                                }
+                                self.emit(ClientEvent::Error(ClientError::Protocol(format!("stream:error ({code})"))));
+                                return SessionLoopOutcome::ReconnectWithBackoff;
+                            }
                             if let Err(e) = self.handle_incoming_node(transport, node).await {
                                 warn!("error handling incoming stanza: {e}");
                                 self.emit(ClientEvent::Error(e));
@@ -251,19 +288,20 @@ impl ClientEngine {
                         }
                         Ok(None) => {
                             info!("WebSocket stream closed by peer");
-                            return true;
+                            return SessionLoopOutcome::ReconnectWithBackoff;
                         }
                         Err(e) => {
                             warn!("transport read error: {e}");
                             self.emit(ClientEvent::Error(e));
-                            return true;
+                            return SessionLoopOutcome::ReconnectWithBackoff;
                         }
                     }
                 }
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
-                        Some(ClientCommand::Disconnect) => return false,
-                        Some(ClientCommand::Shutdown) | None => return false,
+                        Some(ClientCommand::Disconnect | ClientCommand::Shutdown) | None => {
+                            return SessionLoopOutcome::Disconnect;
+                        }
                         Some(other) => {
                             if let Err(e) = self.handle_online_command(transport, other).await {
                                 self.emit(ClientEvent::Error(e));
@@ -282,7 +320,11 @@ impl ClientEngine {
                 before_timestamp,
                 limit,
             } => {
-                let eff_limit = if limit == 0 { self.config.page_size } else { limit };
+                let eff_limit = if limit == 0 {
+                    self.config.page_size
+                } else {
+                    limit
+                };
                 match self
                     .store
                     .fetch_messages(&chat_jid, before_timestamp.as_ref(), eff_limit)
@@ -373,7 +415,14 @@ impl ClientEngine {
         };
         match serde_json::from_str::<MediaDownloadSpec>(&raw_meta) {
             Ok(spec) => {
-                match download_and_decrypt_media(&self.http, &self.store, &self.config.media_dir, &spec).await {
+                match download_and_decrypt_media(
+                    &self.http,
+                    &self.store,
+                    &self.config.media_dir,
+                    &spec,
+                )
+                .await
+                {
                     Ok(path) => {
                         self.emit(ClientEvent::MediaReady {
                             msg_id: msg_id.to_string(),
@@ -384,6 +433,43 @@ impl ClientEngine {
                 }
             }
             Err(e) => self.emit(ClientEvent::Error(ClientError::Media(e.to_string()))),
+        }
+    }
+
+    async fn send_iq_and_wait(
+        &mut self,
+        transport: &mut WaTransport,
+        iq: Node,
+    ) -> Result<Node, ClientError> {
+        let iq_id = iq
+            .get_attr_str("id")
+            .ok_or_else(|| ClientError::Protocol("IQ missing id".into()))?;
+        let (tx, mut rx) = oneshot::channel();
+        self.pending_iqs.insert(iq_id.clone(), tx);
+        transport.send_node(&iq).await?;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(15));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                res = &mut rx => {
+                    return res.map_err(|_| ClientError::Transport("IQ waiter dropped".into()));
+                }
+                _ = &mut deadline => {
+                    self.pending_iqs.remove(&iq_id);
+                    return Err(ClientError::Transport(format!("IQ {iq_id} timed out")));
+                }
+                node_res = transport.recv_node() => {
+                    match node_res? {
+                        Some(node) => {
+                            if let Err(e) = self.handle_incoming_node(transport, node).await {
+                                warn!("error processing node during IQ wait: {e}");
+                            }
+                        }
+                        None => return Err(ClientError::Transport("stream closed while awaiting IQ".into())),
+                    }
+                }
+            }
         }
     }
 
@@ -423,7 +509,7 @@ impl ClientEngine {
                 ..Default::default()
             }
         };
-        let plaintext = proto_msg.encode_to_vec();
+        let plaintext = pad_wa_message(&proto_msg.encode_to_vec());
         let msg_id = self.next_stanza_id();
         let now = chrono::Utc::now().timestamp();
 
@@ -454,11 +540,21 @@ impl ClientEngine {
             ("skmsg", ct)
         } else {
             let bare = to_jid.bare_string();
-            let mut session = self
-                .store
-                .load_session(&bare, to_jid.device)?
-                .ok_or_else(|| ClientError::MissingSession(bare.clone()))?;
-            let ct = session.encrypt(&identity.identity_dh_pub, &plaintext)?;
+            let (session, ct) = if let Some(mut existing) =
+                self.store.load_session(&bare, to_jid.device)?
+            {
+                let ct = existing.encrypt(&identity.identity_dh_pub, &plaintext)?;
+                (existing, ct)
+            } else {
+                // Auto-fetch peer PreKeyBundle from WhatsApp server via IQ (`xmlns="encrypt"`)
+                let iq_id = self.next_stanza_id();
+                let query = build_prekey_query_iq(&iq_id, &to_jid);
+                let resp = self.send_iq_and_wait(transport, query).await?;
+                let bundle = parse_prekey_bundle_response(&resp)?;
+                let signal_id = identity.to_signal_identity();
+                SessionState::initiate_x3dh_and_encrypt(&signal_id, &bundle, &plaintext)?
+            };
+
             let (etype, cbytes) = match ct {
                 SignalCiphertext::PreKey(b) => ("pkmsg", b),
                 SignalCiphertext::Whisper(b) => ("msg", b),
@@ -468,7 +564,8 @@ impl ClientEngine {
             (etype, cbytes)
         };
 
-        let stanza = build_encrypted_message_stanza(&msg_id, &to_jid, enc_type, ciphertext, now, None);
+        let stanza =
+            build_encrypted_message_stanza(&msg_id, &to_jid, enc_type, ciphertext, now, None);
         transport.send_node(&stanza).await?;
 
         self.emit(ClientEvent::MessageReceived(UiMessage::from(stored)));
@@ -478,26 +575,52 @@ impl ClientEngine {
         Ok(())
     }
 
+    async fn upload_unuploaded_prekeys(
+        &mut self,
+        transport: &mut WaTransport,
+    ) -> Result<(), ClientError> {
+        let Some(identity) = self.store.load_device_identity()? else {
+            return Ok(());
+        };
+        let Some(spk) = self.store.load_latest_signed_prekey()? else {
+            return Ok(());
+        };
+        let _ = self.store.ensure_prekeys(10, 50);
+        let prekeys = self.store.list_unuploaded_prekeys(50)?;
+        if prekeys.is_empty() {
+            return Ok(());
+        }
+        let max_id = prekeys.last().map(|p| p.id).unwrap_or(0);
+        let iq_id = self.next_stanza_id();
+        let iq = build_prekey_upload_iq(&iq_id, &identity, &spk, &prekeys);
+        transport.send_node(&iq).await?;
+        self.store.mark_prekeys_uploaded(max_id)?;
+        info!("uploaded {} prekeys to WhatsApp server", prekeys.len());
+        Ok(())
+    }
+
     async fn handle_incoming_node(
         &mut self,
         transport: &mut WaTransport,
-        node: wa_binary::Node,
+        node: Node,
     ) -> Result<(), ClientError> {
         debug!("received stanza <{}>", node.tag);
         match node.tag.as_str() {
-            "iq" => self.handle_iq(transport, &node).await?,
+            "iq" => self.handle_iq(transport, node).await?,
             "success" => {
                 self.emit(ClientEvent::ConnectionStateChanged(ConnectionState::Connected));
+                if let Err(e) = self.upload_unuploaded_prekeys(transport).await {
+                    warn!("failed to upload prekeys after connect: {e}");
+                }
             }
             "message" => self.handle_incoming_message(transport, &node).await?,
             "ack" => self.handle_ack(&node)?,
             "receipt" => self.handle_receipt(&node)?,
             "notification" => self.handle_notification(&node)?,
-            "stream:error" => {
-                let reason = node
-                    .get_attr_str("code")
-                    .unwrap_or_else(|| "stream error".to_string());
-                return Err(ClientError::Protocol(format!("stream:error ({reason})")));
+            "ib" => {
+                if let Some(off) = node.find_child("offline") {
+                    debug!("offline sync completed: count={:?}", off.get_attr_str("count"));
+                }
             }
             _ => {}
         }
@@ -507,10 +630,17 @@ impl ClientEngine {
     async fn handle_iq(
         &mut self,
         transport: &mut WaTransport,
-        node: &wa_binary::Node,
+        node: Node,
     ) -> Result<(), ClientError> {
         let iq_id = node.get_attr_str("id").unwrap_or_default();
         let iq_type = node.get_attr_str("type").unwrap_or_default();
+
+        if (iq_type == "result" || iq_type == "error")
+            && let Some(waiter) = self.pending_iqs.remove(&iq_id)
+        {
+            let _ = waiter.send(node);
+            return Ok(());
+        }
 
         if let Some(pair) = node.find_child("pair-device") {
             if let Some(ref_node) = pair.find_child("ref")
@@ -524,7 +654,7 @@ impl ClientEngine {
                     ));
                     self.emit(ClientEvent::QrCodeUpdated(qr));
                 }
-                let ack = wa_binary::Node::new("iq")
+                let ack = Node::new("iq")
                     .attr("id", iq_id)
                     .attr("type", "result")
                     .attr_jid("to", Jid::server_only("s.whatsapp.net"));
@@ -553,17 +683,20 @@ impl ClientEngine {
         &mut self,
         transport: &mut WaTransport,
         iq_id: &str,
-        pair_success: &wa_binary::Node,
+        pair_success: &Node,
     ) -> Result<(), ClientError> {
         let mut identity = self
             .store
             .load_device_identity()?
             .ok_or_else(|| ClientError::Storage("missing device identity".into()))?;
 
-        let device_jid = pair_success
+        let device_node = pair_success
             .find_child("device")
-            .and_then(|d| d.get_attr_str("jid"))
+            .ok_or_else(|| ClientError::Protocol("pair-success missing <device>".into()))?;
+        let device_jid = device_node
+            .get_attr_str("jid")
             .ok_or_else(|| ClientError::Protocol("pair-success missing device jid".into()))?;
+        let device_lid = device_node.get_attr_str("lid");
 
         let dev_id_bytes = pair_success
             .find_child("device-identity")
@@ -574,18 +707,27 @@ impl ClientEngine {
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
         let mut signed_id = adv::verify_adv_hmac(&hmac_msg, &identity.adv_secret)?;
 
-        let signing_key = SigningKey::from_bytes(&identity.identity_sig_priv);
-        let _details = adv::sign_companion_device_identity(&mut signed_id, &signing_key)?;
-        adv::verify_signed_device_identity(&signed_id, &identity.identity_sig_pub)?;
+        let details = adv::sign_companion_device_identity(
+            &mut signed_id,
+            &identity.identity_dh_priv,
+            &identity.identity_dh_pub,
+        )?;
+        let is_hosted = details.device_type == Some(AdvEncryptionType::Hosted as i32);
+        let _ = adv::verify_account_signature(&signed_id, &identity.identity_dh_pub, is_hosted)?;
 
-        let signed_blob = signed_id.encode_to_vec();
         identity.jid = Some(device_jid.clone());
-        identity.adv_signed_identity_blob = Some(signed_blob.clone());
+        identity.lid = device_lid;
+        identity.adv_signed_identity_blob = Some(signed_id.encode_to_vec());
         identity.paired_at = Some(chrono::Utc::now().timestamp());
         self.store.save_device_identity(&identity)?;
 
+        // Per WhatsApp protocol, omit `account_signature_key` from the self-signed device-identity response.
+        signed_id.account_signature_key = None;
+        let self_signed_blob = signed_id.encode_to_vec();
+        let key_index = details.key_index.unwrap_or(0);
+
         transport
-            .send_node(&build_pair_success_ack(iq_id, signed_blob))
+            .send_node(&build_pair_success_ack(iq_id, self_signed_blob, key_index))
             .await?;
 
         self.emit(ClientEvent::Paired {
@@ -599,7 +741,7 @@ impl ClientEngine {
     async fn handle_incoming_message(
         &mut self,
         transport: &mut WaTransport,
-        node: &wa_binary::Node,
+        node: &Node,
     ) -> Result<(), ClientError> {
         let msg_id = node
             .get_attr_str("id")
@@ -637,7 +779,7 @@ impl ClientEngine {
             other => Err(ClientError::Protocol(format!("unsupported enc type: {other}"))),
         };
 
-        let (plaintext, session_update) = match decrypt_res {
+        let (raw_plaintext, session_update) = match decrypt_res {
             Ok(ok) => {
                 self.retry_counts.remove(&msg_id);
                 ok
@@ -646,14 +788,16 @@ impl ClientEngine {
                 let count = self.retry_counts.entry(msg_id.clone()).or_insert(0);
                 if *count < MAX_DECRYPT_RETRIES {
                     *count += 1;
-                    let retry = build_receipt_or_retry(&from_jid, &msg_id, *count, identity.registration_id);
+                    let retry =
+                        build_retry_receipt_node(&from_jid, &msg_id, *count, identity.registration_id);
                     let _ = transport.send_node(&retry).await;
                 }
                 return Err(e);
             }
         };
 
-        let e2e = E2eMessage::decode(plaintext.as_slice())
+        let unpadded = unpad_wa_message(&raw_plaintext);
+        let e2e = E2eMessage::decode(unpadded)
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
         if let Some(sk_dist) = &e2e.sender_key_distribution_message
@@ -716,15 +860,20 @@ impl ClientEngine {
     fn decrypt_pkmsg(
         &self,
         signal_id: &wa_crypto::IdentityKeyPair,
-        sender_bare: &str,
-        device_id: u16,
+        _sender_bare: &str,
+        _device_id: u16,
         ct_bytes: &[u8],
     ) -> Result<DecryptOutcome, ClientError> {
         let spk = self
             .store
             .load_latest_signed_prekey()?
             .ok_or_else(|| ClientError::Storage("missing signed prekey".into()))?;
-        let pk_msg = wa_proto::e2e::PreKeySignalMessage::decode(ct_bytes)
+        let proto_slice = if ct_bytes.len() > 1 && (ct_bytes[0] >> 4) == 3 {
+            &ct_bytes[1..]
+        } else {
+            ct_bytes
+        };
+        let pk_msg = wa_proto::e2e::PreKeySignalMessage::decode(proto_slice)
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
         let opk = match pk_msg.pre_key_id {
             Some(id) => self.store.load_prekey(id)?,
@@ -732,7 +881,6 @@ impl ClientEngine {
         };
         let (sess, pt, used_opk) =
             SessionState::accept_x3dh_and_decrypt(signal_id, &spk, opk.as_ref(), ct_bytes)?;
-        let _ = (sender_bare, device_id);
         Ok((pt, Some((sess, used_opk))))
     }
 
@@ -783,7 +931,7 @@ impl ClientEngine {
         Ok(())
     }
 
-    fn handle_ack(&self, node: &wa_binary::Node) -> Result<(), ClientError> {
+    fn handle_ack(&self, node: &Node) -> Result<(), ClientError> {
         if let Some(id) = node.get_attr_str("id") {
             let class = node.get_attr_str("class").unwrap_or_default();
             if class == "message" {
@@ -797,7 +945,7 @@ impl ClientEngine {
         Ok(())
     }
 
-    fn handle_receipt(&self, node: &wa_binary::Node) -> Result<(), ClientError> {
+    fn handle_receipt(&self, node: &Node) -> Result<(), ClientError> {
         if let Some(id) = node.get_attr_str("id") {
             let rtype = node.get_attr_str("type").unwrap_or_default();
             let status = match rtype.as_str() {
@@ -810,7 +958,7 @@ impl ClientEngine {
         Ok(())
     }
 
-    fn handle_notification(&self, node: &wa_binary::Node) -> Result<(), ClientError> {
+    fn handle_notification(&self, node: &Node) -> Result<(), ClientError> {
         if let Some(sync_node) = node.find_child("sync") {
             for col in sync_node.children_nodes() {
                 if col.tag == "collection" {
@@ -831,10 +979,6 @@ impl ClientEngine {
         }
         Ok(())
     }
-}
-
-fn build_receipt_or_retry(to: &Jid, msg_id: &str, retry_count: u8, reg_id: u32) -> wa_binary::Node {
-    build_retry_receipt_node(to, msg_id, retry_count, reg_id)
 }
 
 fn extract_ui_content(
@@ -904,5 +1048,7 @@ pub fn compute_backoff_with_jitter(initial_ms: u64, max_ms: u64, attempt: u32) -
     let jitter_span = (base / 5).max(1);
     let mut rng = rand::thread_rng();
     let offset = rng.gen_range(0..=jitter_span * 2);
-    base.saturating_sub(jitter_span).saturating_add(offset).min(max_ms)
+    base.saturating_sub(jitter_span)
+        .saturating_add(offset)
+        .min(max_ms)
 }

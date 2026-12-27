@@ -16,6 +16,8 @@ cbc = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 hkdf = { workspace = true }
+xeddsa = { workspace = true }
+rand10 = { package = "rand", version = "0.10" }
 hex = { workspace = true }
 rand = { workspace = true }
 zeroize = { workspace = true }

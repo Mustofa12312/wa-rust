@@ -60,7 +60,7 @@ impl WaTransport {
         let payload = build_client_payload(identity, spk);
         let payload_bytes = payload.encode_to_vec();
         let (client_finish, _server_cert, noise) =
-            hs.finish_client(&server_hello_frame, &payload_bytes)?;
+            hs.finish_client_with_cert_check(&server_hello_frame, &payload_bytes, config.verify_noise_cert)?;
 
         let finish_frame = encode_frame(&client_finish, None)?;
         ws.send(WsMessage::Binary(finish_frame))
