@@ -32,19 +32,6 @@ pub fn build_qr_texture(ctx: &Context, payload: &str) -> Option<TextureHandle> {
     Some(ctx.load_texture("wa_qr_pairing", img, TextureOptions::NEAREST))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qr_texture_generation_succeeds() {
-        let ctx = Context::default();
-        let tex = build_qr_texture(&ctx, "2@ref123,noisePub,identPub,advSecret").unwrap();
-        assert!(tex.size()[0] > 100);
-        assert_eq!(tex.size()[0], tex.size()[1]);
-    }
-}
-
 /// Loads a downloaded local image file into an `egui::TextureHandle` scaled down if huge.
 pub fn load_image_texture(
     ctx: &Context,
@@ -62,4 +49,17 @@ pub fn load_image_texture(
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(key, color_img, TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_texture_generation_succeeds() {
+        let ctx = Context::default();
+        let tex = build_qr_texture(&ctx, "2@ref123,noisePub,identPub,advSecret").unwrap();
+        assert!(tex.size()[0] > 100);
+        assert_eq!(tex.size()[0], tex.size()[1]);
+    }
 }

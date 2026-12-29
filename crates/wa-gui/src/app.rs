@@ -5,7 +5,7 @@ use eframe::egui::{
     Sense, Stroke, TextureHandle, Vec2,
 };
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use wa_client::{ClientCommand, ClientEvent, ConnectionState, UiMessage, WaClientHandle};
 use wa_store::{ChatSummary, MessageStatus};
@@ -236,7 +236,7 @@ impl WaGuiApp {
         }
     }
 
-    fn insert_media_texture(&mut self, ctx: &egui::Context, msg_id: &str, path: &PathBuf) {
+    fn insert_media_texture(&mut self, ctx: &egui::Context, msg_id: &str, path: &Path) {
         if self.media_textures.contains_key(msg_id) {
             return;
         }
