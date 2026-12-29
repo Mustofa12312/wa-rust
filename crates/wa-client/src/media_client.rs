@@ -1,4 +1,6 @@
 use crate::error::ClientError;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Read, Write};
@@ -170,6 +172,88 @@ pub async fn encrypt_and_upload_media(
         )));
     }
     Ok(hashes)
+}
+
+#[derive(serde::Deserialize)]
+struct MmsUploadResponse {
+    url: Option<String>,
+    direct_path: Option<String>,
+}
+
+/// Encrypts a local file and uploads it to a WhatsApp MMS host returned by `media_conn`.
+/// Returns `(hashes, url, direct_path)`.
+pub async fn upload_encrypted_media_to_mms(
+    http: &reqwest::Client,
+    host: &str,
+    auth: &str,
+    local_path: &Path,
+    media_key: [u8; 32],
+    media_type: MediaType,
+) -> Result<(MediaUploadHashes, String, String), ClientError> {
+    let tmp_enc = std::env::temp_dir().join(format!(
+        "wa_up_{}_{}.waenc.tmp",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let src = local_path.to_path_buf();
+    let dst = tmp_enc.clone();
+
+    let hashes = tokio::task::spawn_blocking(move || -> Result<MediaUploadHashes, ClientError> {
+        let r = std::fs::File::open(&src).map_err(|e| ClientError::Media(e.to_string()))?;
+        let w = std::fs::File::create(&dst).map_err(|e| ClientError::Media(e.to_string()))?;
+        let h = encrypt_media_stream(r, w, &media_key, media_type)?;
+        Ok(h)
+    })
+    .await
+    .map_err(|e| ClientError::Media(e.to_string()))??;
+
+    let mms_kind = match media_type {
+        MediaType::Image => "image",
+        MediaType::Video => "video",
+        MediaType::Audio => "audio",
+        MediaType::Document => "document",
+        MediaType::History => "md-msg-hist",
+        MediaType::AppState => "md-app-state",
+    };
+    let token = URL_SAFE_NO_PAD.encode(hashes.file_enc_sha256);
+    let mut url = url::Url::parse(&format!("https://{host}/mms/{mms_kind}"))
+        .map_err(|e| ClientError::Media(e.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("auth", auth)
+        .append_pair("token", &token);
+
+    let file = tokio::fs::File::open(&tmp_enc)
+        .await
+        .map_err(|e| ClientError::Media(e.to_string()))?;
+    let body = reqwest::Body::wrap_stream(tokio_util_file_stream(file));
+
+    let res = http
+        .post(url.as_str())
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| ClientError::Media(format!("MMS upload failed: {e}")))?;
+    let _ = tokio::fs::remove_file(&tmp_enc).await;
+
+    if !res.status().is_success() {
+        return Err(ClientError::Media(format!(
+            "MMS upload failed with status {}",
+            res.status()
+        )));
+    }
+
+    let parsed: MmsUploadResponse = res
+        .json()
+        .await
+        .map_err(|e| ClientError::Media(format!("MMS response JSON invalid: {e}")))?;
+    let final_url = parsed
+        .url
+        .unwrap_or_else(|| format!("https://{host}/v/t62.7118-24/{token}"));
+    let direct_path = parsed
+        .direct_path
+        .unwrap_or_else(|| format!("/v/t62.7118-24/{token}"));
+
+    Ok((hashes, final_url, direct_path))
 }
 
 fn tokio_util_file_stream(

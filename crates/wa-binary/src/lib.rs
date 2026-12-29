@@ -36,6 +36,17 @@ mod tests {
         let grp: Jid = "12036301234567890@g.us".parse().unwrap();
         assert!(grp.is_group());
         assert_eq!(grp.to_string(), "12036301234567890@g.us");
+
+        let lid_bare: Jid = "100200300@lid".parse().unwrap();
+        let lid_dev: Jid = "100200300:2@lid".parse().unwrap();
+        let node = Node::new("message")
+            .attr_jid("from", lid_bare.clone())
+            .attr_jid("participant", lid_dev.clone())
+            .attr_jid("to", j2.clone());
+        let decoded = unmarshal(&marshal(&node, false).unwrap()).unwrap();
+        assert_eq!(decoded.get_attr_jid("from").as_ref(), Some(&lid_bare));
+        assert_eq!(decoded.get_attr_jid("participant").as_ref(), Some(&lid_dev));
+        assert_eq!(decoded.get_attr_jid("to").as_ref(), Some(&j2));
     }
 
     #[test]

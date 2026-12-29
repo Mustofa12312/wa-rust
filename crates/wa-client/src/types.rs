@@ -15,6 +15,7 @@ pub struct ClientConfig {
     pub max_backoff_ms: u64,
     pub page_size: usize,
     pub verify_noise_cert: bool,
+    pub use_usync: bool,
 }
 
 impl ClientConfig {
@@ -30,6 +31,7 @@ impl ClientConfig {
             max_backoff_ms: 60_000,
             page_size: 40,
             verify_noise_cert: true,
+            use_usync: true,
         }
     }
 }
@@ -101,6 +103,15 @@ pub enum ClientCommand {
         chat_jid: String,
         text: String,
         reply_to: Option<String>,
+    },
+    SendMedia {
+        chat_jid: String,
+        file_path: String,
+        caption: Option<String>,
+    },
+    StartChat {
+        jid: String,
+        title: Option<String>,
     },
     FetchMessages {
         chat_jid: String,

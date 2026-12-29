@@ -3,6 +3,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use md5::{Digest, Md5};
 use prost::Message;
+use sha2::Sha256;
 use wa_binary::{Jid, Node, DEFAULT_PROTOCOL_CONFIG};
 use wa_crypto::{PreKeyBundle, PreKeyRecord, SignedPreKeyRecord, DJB_KEY_TYPE};
 use wa_proto::wa6::{
@@ -380,4 +381,309 @@ pub fn build_pair_success_ack(
                 .attr("key-index", key_index.to_string())
                 .bytes(self_signed_identity_blob),
         ])])
+}
+
+pub fn build_usync_devices_iq(id: &str, sid: &str, users: &[Jid]) -> Node {
+    let user_nodes: Vec<Node> = users
+        .iter()
+        .map(|j| Node::new("user").attr_jid("jid", j.to_bare()))
+        .collect();
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "usync")
+        .attr("type", "get")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .children(vec![Node::new("usync")
+            .attr("sid", sid)
+            .attr("mode", "query")
+            .attr("last", "true")
+            .attr("index", "0")
+            .attr("context", "message")
+            .children(vec![
+                Node::new("query").children(vec![Node::new("devices").attr("version", "2")]),
+                Node::new("list").children(user_nodes),
+            ])])
+}
+
+/// Extracts all `(user_bare_jid, device_id)` targets from a `usync` devices response.
+pub fn parse_usync_devices_response(resp: &Node) -> Result<Vec<Jid>, ClientError> {
+    let mut devices = Vec::new();
+    let Some(usync) = resp.find_child("usync") else {
+        return Ok(devices);
+    };
+    let Some(list) = usync.find_child("list") else {
+        return Ok(devices);
+    };
+    for user in list.children_nodes() {
+        if user.tag != "user" {
+            continue;
+        }
+        let Some(base_jid) = user.get_attr_jid("jid") else {
+            continue;
+        };
+        if let Some(devs) = user.find_child("devices")
+            && let Some(dlist) = devs.find_child("device-list")
+        {
+            for d in dlist.children_nodes() {
+                if d.tag == "device"
+                    && let Some(id_str) = d.get_attr_str("id")
+                    && let Ok(dev_id) = id_str.parse::<u16>()
+                {
+                    let mut j = base_jid.to_bare();
+                    j.device = dev_id;
+                    devices.push(j);
+                }
+            }
+        }
+    }
+    Ok(devices)
+}
+
+pub fn build_multi_prekey_query_iq(id: &str, targets: &[Jid]) -> Node {
+    let users: Vec<Node> = targets
+        .iter()
+        .map(|t| {
+            Node::new("user")
+                .attr_jid("jid", t.clone())
+                .attr("reason", "identity")
+        })
+        .collect();
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "encrypt")
+        .attr("type", "get")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .children(vec![Node::new("key").children(users)])
+}
+
+pub fn parse_multi_prekey_bundle_response(
+    resp: &Node,
+) -> Result<Vec<(Jid, PreKeyBundle)>, ClientError> {
+    let list = resp
+        .find_child("list")
+        .ok_or_else(|| ClientError::Protocol("prekey response missing <list>".into()))?;
+    let mut out = Vec::new();
+    for user in list.children_nodes() {
+        if user.tag != "user" {
+            continue;
+        }
+        if user.find_child("error").is_some() {
+            continue;
+        }
+        let Some(jid) = user.get_attr_jid("jid") else {
+            continue;
+        };
+        if let Ok(bundle) = parse_user_prekey_node(user) {
+            out.push((jid, bundle));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_user_prekey_node(user: &Node) -> Result<PreKeyBundle, ClientError> {
+    let reg_bytes = user
+        .find_child("registration")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <registration>".into()))?;
+    if reg_bytes.len() != 4 {
+        return Err(ClientError::Protocol("invalid <registration> length".into()));
+    }
+    let registration_id = u32::from_be_bytes(reg_bytes.try_into().unwrap());
+
+    let keys_node = user.find_child("keys").unwrap_or(user);
+    let ident_bytes = keys_node
+        .find_child("identity")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <identity>".into()))?;
+    let identity_dh_pub: [u8; 32] = ident_bytes
+        .try_into()
+        .map_err(|_| ClientError::Protocol("invalid <identity> length".into()))?;
+
+    let skey = keys_node
+        .find_child("skey")
+        .ok_or_else(|| ClientError::Protocol("missing <skey>".into()))?;
+    let skey_id_bytes = skey
+        .find_child("id")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <skey>/<id>".into()))?;
+    let signed_prekey_id = parse_3_or_4_byte_id(skey_id_bytes)?;
+    let signed_prekey_pub: [u8; 32] = skey
+        .find_child("value")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <skey>/<value>".into()))?
+        .try_into()
+        .map_err(|_| ClientError::Protocol("invalid <skey>/<value> length".into()))?;
+    let signed_prekey_sig = skey
+        .find_child("signature")
+        .and_then(|n| n.content_bytes())
+        .ok_or_else(|| ClientError::Protocol("missing <skey>/<signature>".into()))?
+        .to_vec();
+
+    let (one_time_prekey_id, one_time_prekey_pub) =
+        if let Some(key_node) = keys_node.find_child("key") {
+            let kid_bytes = key_node
+                .find_child("id")
+                .and_then(|n| n.content_bytes())
+                .ok_or_else(|| ClientError::Protocol("missing <key>/<id>".into()))?;
+            let kid = parse_3_or_4_byte_id(kid_bytes)?;
+            let kval: [u8; 32] = key_node
+                .find_child("value")
+                .and_then(|n| n.content_bytes())
+                .ok_or_else(|| ClientError::Protocol("missing <key>/<value>".into()))?
+                .try_into()
+                .map_err(|_| ClientError::Protocol("invalid <key>/<value> length".into()))?;
+            (Some(kid), Some(kval))
+        } else {
+            (None, None)
+        };
+
+    Ok(PreKeyBundle {
+        registration_id,
+        identity_dh_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_sig,
+        one_time_prekey_id,
+        one_time_prekey_pub,
+    })
+}
+
+pub fn build_group_info_iq(id: &str, group_jid: &Jid) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:g2")
+        .attr("type", "get")
+        .attr_jid("to", group_jid.clone())
+        .children(vec![Node::new("query").attr("request", "interactive")])
+}
+
+pub fn parse_group_info_response(resp: &Node) -> Result<(Option<String>, Vec<Jid>), ClientError> {
+    let group = resp
+        .find_child("group")
+        .ok_or_else(|| ClientError::Protocol("group info missing <group>".into()))?;
+    let subject = group.get_attr_str("subject");
+    let mut participants = Vec::new();
+    for child in group.children_nodes() {
+        if child.tag == "participant"
+            && let Some(jid) = child.get_attr_jid("jid")
+        {
+            participants.push(jid.to_bare());
+        }
+    }
+    Ok((subject, participants))
+}
+
+pub fn build_media_conn_iq(id: &str) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:m")
+        .attr("type", "set")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .children(vec![Node::new("media_conn")])
+}
+
+pub fn parse_media_conn_response(resp: &Node) -> Result<(String, Vec<String>), ClientError> {
+    let mc = resp
+        .find_child("media_conn")
+        .ok_or_else(|| ClientError::Protocol("missing <media_conn>".into()))?;
+    let auth = mc
+        .get_attr_str("auth")
+        .ok_or_else(|| ClientError::Protocol("media_conn missing auth".into()))?;
+    let hosts: Vec<String> = mc
+        .children_nodes()
+        .iter()
+        .filter(|n| n.tag == "host")
+        .filter_map(|n| n.get_attr_str("hostname"))
+        .collect();
+    if hosts.is_empty() {
+        return Err(ClientError::Protocol("media_conn returned no hosts".into()));
+    }
+    Ok((auth, hosts))
+}
+
+pub fn build_app_state_sync_iq(
+    id: &str,
+    collection: &str,
+    version: u64,
+    return_snapshot: bool,
+) -> Node {
+    let mut col = Node::new("collection")
+        .attr("name", collection)
+        .attr("version", version.to_string());
+    if return_snapshot {
+        col = col.attr("return_snapshot", "true");
+    }
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:sync:app:state")
+        .attr("type", "set")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .children(vec![Node::new("sync").children(vec![col])])
+}
+
+pub fn compute_phash(jids: &[Jid]) -> String {
+    let mut strs: Vec<String> = jids.iter().map(ToString::to_string).collect();
+    strs.sort();
+    let mut hasher = Sha256::new();
+    for s in &strs {
+        hasher.update(s.as_bytes());
+    }
+    let digest = hasher.finalize();
+    format!("2:{}", B64.encode(&digest[..6]))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_participants_message_stanza(
+    id: &str,
+    to: &Jid,
+    msg_type: &str,
+    timestamp: i64,
+    participants: Vec<(Jid, &'static str, Vec<u8>)>,
+    skmsg_ct: Option<Vec<u8>>,
+    media_type: Option<&str>,
+    device_identity_blob: Option<Vec<u8>>,
+    phash: Option<&str>,
+) -> Node {
+    let mut children = Vec::new();
+    if let Some(sk_bytes) = skmsg_ct {
+        let mut enc = Node::new("enc")
+            .attr("v", "2")
+            .attr("type", "skmsg")
+            .bytes(sk_bytes);
+        if let Some(mt) = media_type {
+            enc = enc.attr("mediatype", mt);
+        }
+        children.push(enc);
+    }
+
+    if !participants.is_empty() {
+        let to_nodes: Vec<Node> = participants
+            .into_iter()
+            .map(|(jid, enc_type, ct)| {
+                let mut enc = Node::new("enc")
+                    .attr("v", "2")
+                    .attr("type", enc_type)
+                    .bytes(ct);
+                if let Some(mt) = media_type {
+                    enc = enc.attr("mediatype", mt);
+                }
+                Node::new("to").attr_jid("jid", jid).children(vec![enc])
+            })
+            .collect();
+        children.push(Node::new("participants").children(to_nodes));
+    }
+
+    if let Some(blob) = device_identity_blob {
+        children.push(Node::new("device-identity").bytes(blob));
+    }
+
+    let mut msg = Node::new("message")
+        .attr("id", id)
+        .attr("type", msg_type)
+        .attr("t", timestamp.to_string())
+        .attr_jid("to", to.clone());
+    if let Some(ph) = phash {
+        msg = msg.attr("phash", ph);
+    }
+    msg.children(children)
 }

@@ -15,7 +15,9 @@ pub mod sender_key;
 pub mod signal;
 
 pub use error::CryptoError;
-pub use lthash::LtHash16;
+pub use lthash::{
+    decrypt_syncd_value, derive_app_state_keys, encrypt_syncd_value, AppStateMutationKeys, LtHash16,
+};
 pub use media::{
     decrypt_media_stream, derive_media_keys, encrypt_media_stream, MediaType, MediaUploadHashes,
 };
@@ -226,6 +228,12 @@ mod tests {
         let mut h3 = LtHash16::new();
         h3.add_item(b"contact:628111");
         assert_eq!(h1, h3);
+
+        let key = [0x44u8; 32];
+        let key_id = b"\x01\x02\x03\x04\x05\x06";
+        let blob = encrypt_syncd_value(&key, key_id, false, b"sync-action-payload").unwrap();
+        let dec = decrypt_syncd_value(&key, key_id, false, &blob).unwrap();
+        assert_eq!(dec, b"sync-action-payload");
     }
 
     #[test]

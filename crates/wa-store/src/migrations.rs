@@ -1,7 +1,7 @@
 use crate::error::StoreError;
 use rusqlite::Connection;
 
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -35,6 +35,24 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     if existing < 2 {
         let tx = conn.transaction()?;
         let _ = tx.execute("ALTER TABLE device_identity ADD COLUMN lid TEXT", []);
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (2, strftime('%s', 'now'))",
+            [],
+        )?;
+        tx.commit()?;
+    }
+    if existing < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sender_key_distributions (
+                group_jid TEXT NOT NULL,
+                sender_jid TEXT NOT NULL,
+                recipient_jid TEXT NOT NULL,
+                device_id INTEGER NOT NULL,
+                key_id INTEGER NOT NULL,
+                PRIMARY KEY (group_jid, sender_jid, recipient_jid, device_id)
+            );",
+        )?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, strftime('%s', 'now'))",
             [CURRENT_SCHEMA_VERSION],

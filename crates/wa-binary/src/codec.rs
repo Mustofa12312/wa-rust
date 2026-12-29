@@ -129,9 +129,17 @@ fn write_bytes(data: &[u8], buf: &mut BytesMut) {
 }
 
 fn write_jid(jid: &Jid, buf: &mut BytesMut) {
-    if jid.is_ad() && !jid.user.is_empty() {
+    if (jid.device > 0 || jid.agent > 0)
+        && !jid.user.is_empty()
+        && (jid.server == crate::jid::DEFAULT_USER_SERVER || jid.server == crate::jid::LID_SERVER)
+    {
         buf.put_u8(tags::AD_JID);
-        buf.put_u8(jid.agent);
+        let domain = if jid.server == crate::jid::LID_SERVER {
+            jid.agent | 1
+        } else {
+            jid.agent
+        };
+        buf.put_u8(domain);
         buf.put_u8(jid.device as u8);
         write_string(&jid.user, buf);
         return;
@@ -397,11 +405,15 @@ impl<'a> Reader<'a> {
     }
 
     fn read_ad_jid(&mut self) -> Result<Jid, BinaryError> {
-        let agent = self.read_u8()?;
+        let domain = self.read_u8()?;
         let device = self.read_u8()? as u16;
         let user_tag = self.read_u8()?;
         let user = self.read_string_with_tag(user_tag)?;
-        let server = if agent > 0 { "lid" } else { "s.whatsapp.net" };
+        let (server, agent) = if (domain & 1) == 1 {
+            ("lid", domain & !1)
+        } else {
+            ("s.whatsapp.net", domain)
+        };
         Ok(Jid::with_device(user, agent, device, server))
     }
 

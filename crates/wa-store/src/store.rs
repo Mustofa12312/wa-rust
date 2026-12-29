@@ -408,6 +408,114 @@ impl WaStore {
         Ok(())
     }
 
+    pub fn clear_device_identity(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM device_identity", [])?;
+        conn.execute("DELETE FROM sessions", [])?;
+        conn.execute("DELETE FROM sender_keys", [])?;
+        conn.execute("DELETE FROM sender_key_distributions", [])?;
+        conn.execute("DELETE FROM prekeys", [])?;
+        conn.execute("DELETE FROM signed_prekeys", [])?;
+        conn.execute("DELETE FROM app_state_keys", [])?;
+        conn.execute("DELETE FROM app_state_versions", [])?;
+        Ok(())
+    }
+
+    pub fn is_sender_key_distributed(
+        &self,
+        group_jid: &str,
+        sender_jid: &str,
+        recipient_jid: &str,
+        device_id: u16,
+        key_id: u32,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<u32> = conn
+            .query_row(
+                "SELECT key_id FROM sender_key_distributions
+                 WHERE group_jid = ?1 AND sender_jid = ?2 AND recipient_jid = ?3 AND device_id = ?4",
+                params![group_jid, sender_jid, recipient_jid, device_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found == Some(key_id))
+    }
+
+    pub fn mark_sender_key_distributed(
+        &self,
+        group_jid: &str,
+        sender_jid: &str,
+        recipient_jid: &str,
+        device_id: u16,
+        key_id: u32,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sender_key_distributions (group_jid, sender_jid, recipient_jid, device_id, key_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(group_jid, sender_jid, recipient_jid, device_id) DO UPDATE SET key_id = excluded.key_id",
+            params![group_jid, sender_jid, recipient_jid, device_id, key_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_chat_exists(&self, jid: &str, title: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chats (jid, title, unread_count, last_msg_ts)
+             VALUES (?1, ?2, 0, ?3)
+             ON CONFLICT(jid) DO UPDATE SET
+                title = CASE WHEN chats.title = chats.jid THEN excluded.title ELSE chats.title END",
+            params![jid, title, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_chat_history_meta(
+        &self,
+        jid: &str,
+        title: Option<&str>,
+        unread_count: Option<u32>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+        muted_until: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let display = title.unwrap_or(jid);
+        conn.execute(
+            "INSERT INTO chats (jid, title, unread_count, last_msg_ts)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(jid) DO UPDATE SET
+                title = COALESCE(?4, chats.title)",
+            params![jid, display, unread_count.unwrap_or(0) as i64, title],
+        )?;
+        if let Some(u) = unread_count {
+            conn.execute(
+                "UPDATE chats SET unread_count = MAX(unread_count, ?2) WHERE jid = ?1",
+                params![jid, u as i64],
+            )?;
+        }
+        if let Some(p) = pinned {
+            conn.execute(
+                "UPDATE chats SET pinned = ?2 WHERE jid = ?1",
+                params![jid, i32::from(p)],
+            )?;
+        }
+        if let Some(a) = archived {
+            conn.execute(
+                "UPDATE chats SET archived = ?2 WHERE jid = ?1",
+                params![jid, i32::from(a)],
+            )?;
+        }
+        if let Some(m) = muted_until {
+            conn.execute(
+                "UPDATE chats SET muted_until = ?2 WHERE jid = ?1",
+                params![jid, m],
+            )?;
+        }
+        Ok(())
+    }
+
     // ---- App State Sync ----
 
     pub fn save_app_state_key(
