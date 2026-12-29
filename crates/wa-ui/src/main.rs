@@ -6,7 +6,7 @@ mod tui;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::{load_or_create_config, XdgPaths};
-use qr::{render_qr_unicode, render_qr_unicode_with_invert};
+use qr::render_qr_unicode_with_invert;
 use tracing_appender::rolling;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use tui::TuiApp;
@@ -324,11 +324,11 @@ fn seed_demo_data(paths: &XdgPaths) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qr::render_qr_unicode;
+    use crate::qr::render_qr_unicode_with_invert;
 
     #[test]
     fn qr_unicode_render_non_empty() {
-        let rendered = render_qr_unicode("ref123,noisePub,identPub,advSecret");
+        let rendered = render_qr_unicode_with_invert("ref123,noisePub,identPub,advSecret", false);
         assert!(rendered.lines().count() > 8);
         assert!(rendered.contains('█') || rendered.contains('▀') || rendered.contains('▄'));
     }
