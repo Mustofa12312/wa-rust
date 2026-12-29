@@ -1,5 +1,5 @@
 use crate::notify::send_desktop_notification;
-use crate::qr::render_qr_unicode;
+use crate::qr::render_qr_unicode_with_invert;
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
 use crossterm::{
@@ -44,6 +44,7 @@ pub struct TuiApp {
     input: String,
     reply_to_id: Option<String>,
     qr_payload: Option<String>,
+    qr_invert: bool,
     search_mode: bool,
     search_query: String,
     search_results: Vec<UiMessage>,
@@ -72,6 +73,7 @@ impl TuiApp {
             input: String::new(),
             reply_to_id: None,
             qr_payload: None,
+            qr_invert: false,
             search_mode: false,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -229,6 +231,11 @@ impl TuiApp {
     async fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        if self.qr_payload.is_some() && code == KeyCode::Char('i') {
+            self.qr_invert = !self.qr_invert;
             return;
         }
 
@@ -728,12 +735,39 @@ impl TuiApp {
     }
 
     fn draw_qr_modal(&self, f: &mut Frame, qr: &str) {
-        let area = centered_rect(70, 80, f.area());
+        let rendered = render_qr_unicode_with_invert(qr, self.qr_invert);
+        let qr_lines: Vec<&str> = rendered.lines().collect();
+        let qr_h = qr_lines.len() as u16;
+        let qr_w = qr_lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(50) as u16;
+
+        let term = f.area();
+        let need_w = qr_w + 2;
+        let need_h = qr_h + 2;
+        let area = centered_exact(need_w, need_h, term);
         f.render_widget(Clear, area);
-        let rendered = render_qr_unicode(qr);
+
+        if term.width < need_w || term.height < need_h {
+            let msg = format!(
+                "Terminal terlalu kecil untuk QR ({}x{}, butuh {}x{}).\nPerbesar terminal / zoom out font, atau jalankan:\n  cargo run -p wa-ui -- pair",
+                term.width, term.height, need_w, need_h
+            );
+            let p = Paragraph::new(msg).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" QR Pairing — Perbesar Terminal ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow)),
+            );
+            f.render_widget(p, area);
+            return;
+        }
+
         let p = Paragraph::new(rendered).block(
             Block::default()
-                .title(" Pindai QR Code (WhatsApp -> Perangkat Tertaut) ")
+                .title(" Pindai QR (Perangkat Tertaut) [i: balik warna, q: keluar] ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Green)),
         );
@@ -813,4 +847,12 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(v[1])[1]
+}
+
+fn centered_exact(width: u16, height: u16, r: Rect) -> Rect {
+    let w = width.min(r.width);
+    let h = height.min(r.height);
+    let x = r.x + (r.width.saturating_sub(w)) / 2;
+    let y = r.y + (r.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
 }

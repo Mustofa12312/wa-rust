@@ -6,7 +6,7 @@ mod tui;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::{load_or_create_config, XdgPaths};
-use qr::render_qr_unicode;
+use qr::{render_qr_unicode, render_qr_unicode_with_invert};
 use tracing_appender::rolling;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use tui::TuiApp;
@@ -29,7 +29,11 @@ enum Commands {
     /// Launch the interactive ratatui TUI (default)
     Tui,
     /// Pair a secondary test device via terminal QR code
-    Pair,
+    Pair {
+        /// Invert QR foreground/background colors (use on light-themed terminals)
+        #[arg(long)]
+        invert: bool,
+    },
     /// Show current session, storage paths, and local statistics
     Status,
     /// Search local messages using SQLite FTS5
@@ -56,13 +60,12 @@ async fn main() -> Result<()> {
     let paths = XdgPaths::resolve()?;
     let app_cfg = load_or_create_config(&paths)?;
 
-    // Rolling local log file in ~/.local/state/wa-rust/app.log (never spam systemd-journald).
+    // Synchronous rolling local log file in ~/.local/state/wa-rust/app.log so logs never get lost on Ctrl+C.
     let file_appender = rolling::daily(&paths.state_dir, "app.log");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
     let filter = EnvFilter::try_new(&app_cfg.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
+        .with(fmt::layer().with_writer(file_appender).with_ansi(false))
         .init();
 
     let cli = Cli::parse();
@@ -74,8 +77,8 @@ async fn main() -> Result<()> {
             app.run().await?;
             let _ = join.await;
         }
-        Commands::Pair => {
-            run_cli_pair(&paths, &app_cfg).await?;
+        Commands::Pair { invert } => {
+            run_cli_pair(&paths, &app_cfg, invert).await?;
         }
         Commands::Status => {
             run_cli_status(&paths)?;
@@ -125,7 +128,7 @@ fn build_client_config(paths: &XdgPaths, app_cfg: &config::AppConfig) -> ClientC
     cfg
 }
 
-async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<()> {
+async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig, invert: bool) -> Result<()> {
     let client_cfg = build_client_config(paths, app_cfg);
     let (handle, join) = spawn_client(client_cfg)?;
     let mut rx = handle.subscribe();
@@ -140,6 +143,9 @@ async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<(
     }
 
     println!("Menghubungkan ke WhatsApp server untuk pairing QR...");
+    if !invert {
+        println!("(Tips: jika terminal Anda berlatar terang/putih, gunakan `cargo run -p wa-ui -- pair --invert`)");
+    }
     handle.send_command(ClientCommand::StartPairing).await?;
 
     loop {
@@ -152,7 +158,7 @@ async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<(
                 match ev {
                     Ok(ClientEvent::QrCodeUpdated(qr)) => {
                         println!("\nPindai QR code berikut dari WhatsApp -> Perangkat Tertaut:\n");
-                        println!("{}", render_qr_unicode(&qr));
+                        println!("{}", render_qr_unicode_with_invert(&qr, invert));
                     }
                     Ok(ClientEvent::Paired { jid, push_name }) => {
                         println!("Pairing terverifikasi untuk {jid} ({push_name}). Menyelesaikan reconnect...");

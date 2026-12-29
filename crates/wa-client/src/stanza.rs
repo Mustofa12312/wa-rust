@@ -92,7 +92,7 @@ pub fn build_client_payload(
     }
 
     let companion_props = CompanionProps {
-        os: Some("wa-rust".to_string()),
+        os: Some("Linux".to_string()),
         version: Some(user_agent::AppVersion {
             primary: Some(0),
             secondary: Some(1),
@@ -100,7 +100,7 @@ pub fn build_client_payload(
             quaternary: None,
             quinary: None,
         }),
-        platform_type: Some(companion_props::PlatformType::Desktop as i32),
+        platform_type: Some(companion_props::PlatformType::Chrome as i32),
         require_full_sync: Some(false),
         history_sync_config: Some(companion_props::HistorySyncConfig {
             storage_quota_mb: Some(10240),

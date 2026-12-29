@@ -114,6 +114,8 @@ struct ClientEngine {
     pending_iqs: HashMap<String, oneshot::Sender<Node>>,
     pending_app_state_iqs: HashSet<String>,
     pending_prekey_uploads: HashMap<String, u32>,
+    qr_refs: Vec<String>,
+    qr_ref_index: usize,
 }
 
 impl ClientEngine {
@@ -138,6 +140,8 @@ impl ClientEngine {
             pending_iqs: HashMap::new(),
             pending_app_state_iqs: HashSet::new(),
             pending_prekey_uploads: HashMap::new(),
+            qr_refs: Vec::new(),
+            qr_ref_index: 0,
         }
     }
 
@@ -222,6 +226,8 @@ impl ClientEngine {
                     self.pending_iqs.clear();
                     self.pending_app_state_iqs.clear();
                     self.pending_prekey_uploads.clear();
+                    self.qr_refs.clear();
+                    self.qr_ref_index = 0;
 
                     match outcome {
                         SessionLoopOutcome::Disconnect => {
@@ -286,6 +292,8 @@ impl ClientEngine {
         let mut keepalive =
             tokio::time::interval(Duration::from_secs(self.config.keepalive_interval_secs));
         keepalive.tick().await;
+        let mut qr_rotate = tokio::time::interval(Duration::from_secs(20));
+        qr_rotate.tick().await;
 
         loop {
             tokio::select! {
@@ -295,6 +303,20 @@ impl ClientEngine {
                     if let Err(e) = transport.send_node(&ping).await {
                         warn!("keepalive ping failed: {e}");
                         return SessionLoopOutcome::ReconnectWithBackoff;
+                    }
+                }
+                _ = qr_rotate.tick(), if !self.qr_refs.is_empty() => {
+                    self.qr_ref_index += 1;
+                    if self.qr_ref_index < self.qr_refs.len() {
+                        if let Ok(Some(identity)) = self.store.load_device_identity() {
+                            let qr = format_qr_payload(&self.qr_refs[self.qr_ref_index], &identity);
+                            info!("rotating QR code ref ({}/{})", self.qr_ref_index + 1, self.qr_refs.len());
+                            self.emit(ClientEvent::QrCodeUpdated(qr));
+                        }
+                    } else {
+                        info!("all QR refs expired, reconnecting for fresh QR");
+                        self.qr_refs.clear();
+                        return SessionLoopOutcome::ImmediateReconnect;
                     }
                 }
                 res = transport.recv_node() => {
@@ -343,6 +365,7 @@ impl ClientEngine {
             return None;
         }
         let code = node.get_attr_str("code").unwrap_or_default();
+        warn!("received stream:error code={code:?} attrs={:?}", node.attrs);
         if code == "515" {
             return Some(SessionLoopOutcome::ImmediateReconnect);
         }
@@ -1185,12 +1208,19 @@ impl ClientEngine {
         }
 
         if let Some(pair) = node.find_child("pair-device") {
-            if let Some(ref_node) = pair.find_child("ref")
-                && let Some(ref_bytes) = ref_node.content_bytes()
-            {
-                let ref_str = String::from_utf8_lossy(ref_bytes).to_string();
+            let refs: Vec<String> = pair
+                .children_nodes()
+                .iter()
+                .filter(|n| n.tag == "ref")
+                .filter_map(|n| n.content_bytes())
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .collect();
+            info!("received <pair-device> with {} ref token(s)", refs.len());
+            if let Some(first_ref) = refs.first() {
                 if let Some(identity) = self.store.load_device_identity()? {
-                    let qr = format_qr_payload(&ref_str, &identity);
+                    let qr = format_qr_payload(first_ref, &identity);
+                    self.qr_refs = refs;
+                    self.qr_ref_index = 0;
                     self.emit(ClientEvent::ConnectionStateChanged(
                         ConnectionState::WaitingForQr,
                     ));
@@ -1227,6 +1257,8 @@ impl ClientEngine {
         iq_id: &str,
         pair_success: &Node,
     ) -> Result<(), ClientError> {
+        self.qr_refs.clear();
+        info!("received <pair-success> iq_id={iq_id}");
         let mut identity = self
             .store
             .load_device_identity()?
@@ -1239,6 +1271,7 @@ impl ClientEngine {
             .get_attr_str("jid")
             .ok_or_else(|| ClientError::Protocol("pair-success missing device jid".into()))?;
         let device_lid = device_node.get_attr_str("lid");
+        info!("pair-success device_jid={device_jid} lid={device_lid:?}");
 
         let dev_id_bytes = pair_success
             .find_child("device-identity")
@@ -1254,7 +1287,9 @@ impl ClientEngine {
             &identity.identity_dh_priv,
             &identity.identity_dh_pub,
         )?;
-        let is_hosted = details.device_type == Some(AdvEncryptionType::Hosted as i32);
+        let is_hosted = details.account_type == Some(AdvEncryptionType::Hosted as i32)
+            || hmac_msg.account_type == Some(AdvEncryptionType::Hosted as i32)
+            || details.device_type == Some(AdvEncryptionType::Hosted as i32);
         let _ = adv::verify_account_signature(&signed_id, &identity.identity_dh_pub, is_hosted)?;
 
         identity.jid = Some(device_jid.clone());
