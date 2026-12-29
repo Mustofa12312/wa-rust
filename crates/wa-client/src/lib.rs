@@ -478,7 +478,7 @@ mod tests {
         let mut rx = handle.subscribe();
 
         handle.send_command(ClientCommand::StartPairing).await.unwrap();
-        let qr = tokio::time::timeout(Duration::from_secs(15), async {
+        let qr = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 match rx.recv().await.unwrap() {
                     ClientEvent::QrCodeUpdated(q) => return Ok::<String, ClientError>(q),

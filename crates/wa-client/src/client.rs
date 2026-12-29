@@ -80,6 +80,7 @@ pub fn spawn_client(
 
 enum SessionLoopOutcome {
     Disconnect,
+    Shutdown,
     ReconnectWithBackoff,
     ImmediateReconnect,
 }
@@ -206,6 +207,12 @@ impl ClientEngine {
                             ));
                             continue;
                         }
+                        SessionLoopOutcome::Shutdown => {
+                            self.emit(ClientEvent::ConnectionStateChanged(
+                                ConnectionState::Disconnected,
+                            ));
+                            return;
+                        }
                         SessionLoopOutcome::ImmediateReconnect => {
                             info!("performing immediate post-pairing reconnect (515)");
                             continue;
@@ -299,8 +306,11 @@ impl ClientEngine {
                 }
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
-                        Some(ClientCommand::Disconnect | ClientCommand::Shutdown) | None => {
+                        Some(ClientCommand::Disconnect) => {
                             return SessionLoopOutcome::Disconnect;
+                        }
+                        Some(ClientCommand::Shutdown) | None => {
+                            return SessionLoopOutcome::Shutdown;
                         }
                         Some(other) => {
                             if let Err(e) = self.handle_online_command(transport, other).await {
