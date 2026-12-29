@@ -89,6 +89,7 @@ fn main() -> Result<()> {
     };
 
     let rt_handle = rt.handle().clone();
+    let rt_handle_app = rt.handle().clone();
     let client_for_shutdown = handle.clone();
     let res = eframe::run_native(
         "WhatsApp (wa-rust)",
@@ -106,7 +107,7 @@ fn main() -> Result<()> {
 
             Ok(Box::new(WaGuiApp::new(
                 cc,
-                rt.handle().clone(),
+                rt_handle_app,
                 handle,
                 ev_rx,
                 app_cfg.notifications_enabled,

@@ -447,7 +447,7 @@ impl WaGuiApp {
         ui.painter().hline(
             ui.available_rect_before_wrap().x_range(),
             ui.cursor().top(),
-            Stroke::new(1.0, BG_DIVIDER),
+            Stroke::new(1.0_f32, BG_DIVIDER),
         );
 
         let query_lower = self.chat_search.to_lowercase();
