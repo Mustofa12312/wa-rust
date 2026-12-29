@@ -47,6 +47,10 @@ pub struct TuiApp {
     search_mode: bool,
     search_query: String,
     search_results: Vec<UiMessage>,
+    new_chat_mode: bool,
+    new_chat_input: String,
+    attach_mode: bool,
+    attach_input: String,
     status_banner: String,
     should_quit: bool,
 }
@@ -71,7 +75,11 @@ impl TuiApp {
             search_mode: false,
             search_query: String::new(),
             search_results: Vec::new(),
-            status_banner: "Tab: panel | j/k: navigasi | Enter: buka/kirim | /: cari | g: muat lama | q: keluar".to_string(),
+            new_chat_mode: false,
+            new_chat_input: String::new(),
+            attach_mode: false,
+            attach_input: String::new(),
+            status_banner: "Tab: panel | n: chat baru | a: kirim file | r: balas | d: unduh | /: cari | q: keluar".to_string(),
             should_quit: false,
         }
     }
@@ -224,6 +232,90 @@ impl TuiApp {
             return;
         }
 
+        if self.new_chat_mode {
+            match code {
+                KeyCode::Esc => {
+                    self.new_chat_mode = false;
+                    self.new_chat_input.clear();
+                }
+                KeyCode::Enter => {
+                    let raw = self.new_chat_input.trim().to_string();
+                    self.new_chat_mode = false;
+                    self.new_chat_input.clear();
+                    if !raw.is_empty() {
+                        let jid = normalize_jid_input(&raw);
+                        self.messages.clear();
+                        self.msg_state.select(None);
+                        self.has_more_messages = false;
+                        self.active_chat_jid = Some(jid.clone());
+                        self.focus = FocusPane::Input;
+                        let _ = self
+                            .handle
+                            .send_command(ClientCommand::StartChat {
+                                jid: jid.clone(),
+                                title: None,
+                            })
+                            .await;
+                        let _ = self
+                            .handle
+                            .send_command(ClientCommand::FetchMessages {
+                                chat_jid: jid,
+                                before_timestamp: None,
+                                limit: self.page_size,
+                            })
+                            .await;
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.new_chat_input.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.new_chat_input.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.attach_mode {
+            match code {
+                KeyCode::Esc => {
+                    self.attach_mode = false;
+                    self.attach_input.clear();
+                }
+                KeyCode::Enter => {
+                    let raw = self.attach_input.trim().to_string();
+                    self.attach_mode = false;
+                    self.attach_input.clear();
+                    if !raw.is_empty()
+                        && let Some(chat_jid) = self.active_chat_jid.clone()
+                    {
+                        let (path_str, caption) = match raw.split_once('|') {
+                            Some((p, c)) => (p.trim().to_string(), Some(c.trim().to_string())),
+                            None => (raw, None),
+                        };
+                        self.status_banner = format!("Mengunggah {path_str}...");
+                        let _ = self
+                            .handle
+                            .send_command(ClientCommand::SendMedia {
+                                chat_jid,
+                                file_path: path_str,
+                                caption,
+                            })
+                            .await;
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.attach_input.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.attach_input.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.search_mode {
             match code {
                 KeyCode::Esc => {
@@ -299,6 +391,18 @@ impl TuiApp {
                 self.search_mode = true;
                 self.search_query.clear();
                 self.search_results.clear();
+            }
+            KeyCode::Char('n') => {
+                self.new_chat_mode = true;
+                self.new_chat_input.clear();
+            }
+            KeyCode::Char('a') => {
+                if self.active_chat_jid.is_some() {
+                    self.attach_mode = true;
+                    self.attach_input.clear();
+                } else {
+                    self.status_banner = "Pilih atau buka chat dulu sebelum mengirim file.".to_string();
+                }
             }
             KeyCode::Char('j') | KeyCode::Down => match self.focus {
                 FocusPane::ChatList => {
@@ -459,9 +563,33 @@ impl TuiApp {
 
         if let Some(qr) = &self.qr_payload {
             self.draw_qr_modal(f, qr);
+        } else if self.new_chat_mode {
+            self.draw_prompt_modal(
+                f,
+                " Chat Baru (Nomor HP e.g. 628123... atau JID) — Enter buka, Esc batal ",
+                &self.new_chat_input,
+            );
+        } else if self.attach_mode {
+            self.draw_prompt_modal(
+                f,
+                " Kirim Media (path/file.jpg atau path|caption) — Enter kirim, Esc batal ",
+                &self.attach_input,
+            );
         } else if self.search_mode {
             self.draw_search_modal(f);
         }
+    }
+
+    fn draw_prompt_modal(&self, f: &mut Frame, title: &str, value: &str) {
+        let area = centered_rect(65, 22, f.area());
+        f.render_widget(Clear, area);
+        let box_widget = Paragraph::new(value).block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(box_widget, area);
     }
 
     fn draw_chat_list(&mut self, f: &mut Frame, area: Rect) {
@@ -655,6 +783,16 @@ fn format_ts(ts: i64) -> String {
         _ => DateTime::from_timestamp(ts, 0)
             .map(|d| d.format("%H:%M").to_string())
             .unwrap_or_else(|| "--:--".to_string()),
+    }
+}
+
+fn normalize_jid_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') {
+        trimmed.to_string()
+    } else {
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        format!("{digits}@s.whatsapp.net")
     }
 }
 

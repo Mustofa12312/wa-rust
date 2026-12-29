@@ -1,33 +1,51 @@
 use crate::error::ClientError;
-use crate::media_client::{download_and_decrypt_media, MediaDownloadSpec};
-use crate::stanza::{
-    build_encrypted_message_stanza, build_pair_success_ack, build_ping_iq, build_pong_iq,
-    build_prekey_query_iq, build_prekey_upload_iq, build_receipt_node, build_retry_receipt_node,
-    format_qr_payload, parse_prekey_bundle_response,
+use crate::media_client::{
+    download_and_decrypt_media, upload_encrypted_media_to_mms, MediaDownloadSpec,
 };
-use crate::sync::apply_syncd_patch;
+use crate::stanza::{
+    build_app_state_sync_iq, build_encrypted_message_stanza, build_group_info_iq,
+    build_media_conn_iq, build_multi_prekey_query_iq, build_pair_success_ack,
+    build_participants_message_stanza, build_ping_iq, build_pong_iq, build_prekey_upload_iq,
+    build_receipt_node, build_retry_receipt_node, build_usync_devices_iq, compute_phash,
+    format_qr_payload, parse_group_info_response, parse_media_conn_response,
+    parse_multi_prekey_bundle_response, parse_usync_devices_response,
+};
+use crate::sync::{
+    apply_syncd_patch, extract_ui_content, process_app_state_sync_response,
+    process_history_sync_notification,
+};
 use crate::transport::WaTransport;
 use crate::types::{ClientCommand, ClientConfig, ClientEvent, ConnectionState, UiMessage};
 use prost::Message as ProstMessage;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 use wa_binary::{Jid, Node};
 use wa_crypto::{
-    adv, pad_wa_message, unpad_wa_message, SenderKeyState, SessionState, SignalCiphertext,
+    adv, pad_wa_message, unpad_wa_message, MediaType, PreKeyBundle, SenderKeyState, SessionState,
+    SignalCiphertext,
 };
 use wa_proto::adv::{AdvEncryptionType, AdvSignedDeviceIdentityHmac};
 use wa_proto::e2e::{
-    ContextInfo, ExtendedTextMessage, Message as E2eMessage, ProtocolMessage,
+    AudioMessage, ContextInfo, DeviceSentMessage, DocumentMessage, ExtendedTextMessage,
+    ImageMessage, Message as E2eMessage, ProtocolMessage, SenderKeyDistributionMessage,
 };
 use wa_proto::syncd::SyncdPatch;
-use wa_store::{MessageStatus, StoredMessage, WaStore};
+use wa_store::{MessageStatus, StoredDeviceIdentity, StoredMessage, WaStore};
 
 const BOUNDED_CHANNEL_CAPACITY: usize = 256;
 const MAX_DECRYPT_RETRIES: u8 = 3;
+const APP_STATE_COLLECTIONS: &[&str] = &[
+    "critical_block",
+    "critical_unblock_low",
+    "regular_high",
+    "regular_low",
+    "regular",
+];
 
 type DecryptOutcome = (Vec<u8>, Option<(SessionState, Option<u32>)>);
 
@@ -94,6 +112,8 @@ struct ClientEngine {
     msg_counter: AtomicU64,
     retry_counts: HashMap<String, u8>,
     pending_iqs: HashMap<String, oneshot::Sender<Node>>,
+    pending_app_state_iqs: HashSet<String>,
+    pending_prekey_uploads: HashMap<String, u32>,
 }
 
 impl ClientEngine {
@@ -116,6 +136,8 @@ impl ClientEngine {
             msg_counter: AtomicU64::new(1),
             retry_counts: HashMap::new(),
             pending_iqs: HashMap::new(),
+            pending_app_state_iqs: HashSet::new(),
+            pending_prekey_uploads: HashMap::new(),
         }
     }
 
@@ -189,7 +211,7 @@ impl ClientEngine {
                 Ok(mut transport) => {
                     attempt = 0;
                     let init_state = if identity.is_paired() {
-                        ConnectionState::Connected
+                        ConnectionState::Handshaking
                     } else {
                         ConnectionState::WaitingForQr
                     };
@@ -198,6 +220,8 @@ impl ClientEngine {
                     let outcome = self.run_connected_session(&mut transport).await;
                     transport.close().await;
                     self.pending_iqs.clear();
+                    self.pending_app_state_iqs.clear();
+                    self.pending_prekey_uploads.clear();
 
                     match outcome {
                         SessionLoopOutcome::Disconnect => {
@@ -276,17 +300,8 @@ impl ClientEngine {
                 res = transport.recv_node() => {
                     match res {
                         Ok(Some(node)) => {
-                            if node.tag == "stream:error" {
-                                let code = node.get_attr_str("code").unwrap_or_default();
-                                if code == "515" {
-                                    return SessionLoopOutcome::ImmediateReconnect;
-                                }
-                                if code == "401" {
-                                    self.emit(ClientEvent::Error(ClientError::Protocol("device logged out (401)".into())));
-                                    return SessionLoopOutcome::Disconnect;
-                                }
-                                self.emit(ClientEvent::Error(ClientError::Protocol(format!("stream:error ({code})"))));
-                                return SessionLoopOutcome::ReconnectWithBackoff;
+                            if let Some(outcome) = self.check_stream_error(&node) {
+                                return outcome;
                             }
                             if let Err(e) = self.handle_incoming_node(transport, node).await {
                                 warn!("error handling incoming stanza: {e}");
@@ -321,6 +336,26 @@ impl ClientEngine {
                 }
             }
         }
+    }
+
+    fn check_stream_error(&self, node: &Node) -> Option<SessionLoopOutcome> {
+        if node.tag != "stream:error" {
+            return None;
+        }
+        let code = node.get_attr_str("code").unwrap_or_default();
+        if code == "515" {
+            return Some(SessionLoopOutcome::ImmediateReconnect);
+        }
+        if code == "401" {
+            self.emit(ClientEvent::Error(ClientError::Protocol(
+                "device logged out (401)".into(),
+            )));
+            return Some(SessionLoopOutcome::Disconnect);
+        }
+        self.emit(ClientEvent::Error(ClientError::Protocol(format!(
+            "stream:error ({code})"
+        ))));
+        Some(SessionLoopOutcome::ReconnectWithBackoff)
     }
 
     async fn handle_offline_command(&self, cmd: ClientCommand) {
@@ -361,6 +396,18 @@ impl ClientEngine {
                     self.emit(ClientEvent::ChatListUpdated(chats));
                 }
             }
+            ClientCommand::StartChat { jid, title } => {
+                let bare = jid
+                    .parse::<Jid>()
+                    .map(|j| j.bare_string())
+                    .unwrap_or(jid);
+                let disp = title.unwrap_or_else(|| bare.clone());
+                if let Err(e) = self.store.ensure_chat_exists(&bare, &disp) {
+                    self.emit(ClientEvent::Error(e.into()));
+                } else if let Ok(chats) = self.store.list_chats(100, false) {
+                    self.emit(ClientEvent::ChatListUpdated(chats));
+                }
+            }
             ClientCommand::SearchMessages { query, limit } => {
                 match self.store.search_messages(&query, limit.max(20)) {
                     Ok(rows) => {
@@ -375,7 +422,7 @@ impl ClientEngine {
             ClientCommand::DownloadMedia { msg_id } => {
                 self.handle_download_media(&msg_id).await;
             }
-            ClientCommand::SendText { .. } => {
+            ClientCommand::SendText { .. } | ClientCommand::SendMedia { .. } => {
                 self.emit(ClientEvent::Error(ClientError::NotConnected));
             }
             _ => {}
@@ -394,6 +441,14 @@ impl ClientEngine {
                 reply_to,
             } => {
                 self.send_text_message(transport, &chat_jid, &text, reply_to.as_deref())
+                    .await
+            }
+            ClientCommand::SendMedia {
+                chat_jid,
+                file_path,
+                caption,
+            } => {
+                self.send_media_message(transport, &chat_jid, &file_path, caption.as_deref())
                     .await
             }
             ClientCommand::MarkRead { chat_jid } => {
@@ -472,6 +527,10 @@ impl ClientEngine {
                 node_res = transport.recv_node() => {
                     match node_res? {
                         Some(node) => {
+                            if node.tag == "stream:error" {
+                                let code = node.get_attr_str("code").unwrap_or_default();
+                                return Err(ClientError::Protocol(format!("stream:error ({code}) during IQ")));
+                            }
                             if let Err(e) = self.handle_incoming_node(transport, node).await {
                                 warn!("error processing node during IQ wait: {e}");
                             }
@@ -519,10 +578,9 @@ impl ClientEngine {
                 ..Default::default()
             }
         };
-        let plaintext = pad_wa_message(&proto_msg.encode_to_vec());
+
         let msg_id = self.next_stanza_id();
         let now = chrono::Utc::now().timestamp();
-
         let stored = StoredMessage {
             id: msg_id.clone(),
             chat_jid: to_jid.bare_string(),
@@ -537,52 +595,474 @@ impl ClientEngine {
             raw_media_meta: None,
         };
 
-        let (enc_type, ciphertext) = if to_jid.is_group() {
-            let group_bare = to_jid.bare_string();
-            let mut sk = self
-                .store
-                .load_sender_key(&group_bare, &stored.sender_jid)?
-                .unwrap_or_else(|| SenderKeyState::generate(rand::random::<u32>()));
-            let ct = sk.encrypt(&plaintext)?;
-            self.store
-                .save_sender_key(&group_bare, &stored.sender_jid, &sk)?;
-            self.store.insert_message(&group_bare, &stored, false)?;
-            ("skmsg", ct)
-        } else {
-            let bare = to_jid.bare_string();
-            let (session, ct) = if let Some(mut existing) =
-                self.store.load_session(&bare, to_jid.device)?
-            {
-                let ct = existing.encrypt(&identity.identity_dh_pub, &plaintext)?;
-                (existing, ct)
-            } else {
-                // Auto-fetch peer PreKeyBundle from WhatsApp server via IQ (`xmlns="encrypt"`)
-                let iq_id = self.next_stanza_id();
-                let query = build_prekey_query_iq(&iq_id, &to_jid);
-                let resp = self.send_iq_and_wait(transport, query).await?;
-                let bundle = parse_prekey_bundle_response(&resp)?;
-                let signal_id = identity.to_signal_identity();
-                SessionState::initiate_x3dh_and_encrypt(&signal_id, &bundle, &plaintext)?
-            };
+        self.encrypt_and_send_e2e_message(
+            transport,
+            &identity,
+            &to_jid,
+            proto_msg,
+            &msg_id,
+            "text",
+            None,
+            now,
+            &stored,
+        )
+        .await
+    }
 
-            let (etype, cbytes) = match ct {
-                SignalCiphertext::PreKey(b) => ("pkmsg", b),
-                SignalCiphertext::Whisper(b) => ("msg", b),
-            };
-            self.store
-                .commit_outgoing_signal_message(&bare, to_jid.device, &session, &bare, &stored)?;
-            (etype, cbytes)
+    async fn send_media_message(
+        &mut self,
+        transport: &mut WaTransport,
+        chat_jid_str: &str,
+        file_path_str: &str,
+        caption: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let path = Path::new(file_path_str);
+        if !path.is_file() {
+            return Err(ClientError::Media(format!(
+                "file not found: {}",
+                path.display()
+            )));
+        }
+
+        let to_jid: Jid = chat_jid_str.parse()?;
+        let identity = self
+            .store
+            .load_device_identity()?
+            .ok_or_else(|| ClientError::Storage("missing device identity".into()))?;
+        let my_jid = identity
+            .jid
+            .clone()
+            .unwrap_or_else(|| "me@s.whatsapp.net".to_string());
+
+        let (media_type, mime, wa_media_label, ui_msg_type) = detect_media_kind(path);
+        let iq_id = self.next_stanza_id();
+        let mc_resp = self
+            .send_iq_and_wait(transport, build_media_conn_iq(&iq_id))
+            .await?;
+        let (auth, hosts) = parse_media_conn_response(&mc_resp)?;
+
+        let media_key: [u8; 32] = rand::random();
+        let (hashes, url, direct_path) =
+            upload_encrypted_media_to_mms(&self.http, &hosts[0], &auth, path, media_key, media_type)
+                .await?;
+
+        let now = chrono::Utc::now().timestamp();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+
+        let (proto_msg, body_text) = match media_type {
+            MediaType::Image => (
+                E2eMessage {
+                    image_message: Some(Box::new(ImageMessage {
+                        url: Some(url),
+                        mimetype: Some(mime.clone()),
+                        caption: caption.map(str::to_string),
+                        file_sha256: Some(hashes.file_sha256.to_vec().into()),
+                        file_length: Some(hashes.plain_len),
+                        media_key: Some(media_key.to_vec().into()),
+                        file_enc_sha256: Some(hashes.file_enc_sha256.to_vec().into()),
+                        direct_path: Some(direct_path),
+                        media_key_timestamp: Some(now),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                caption
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("[Gambar: {file_name}]")),
+            ),
+            MediaType::Audio => (
+                E2eMessage {
+                    audio_message: Some(Box::new(AudioMessage {
+                        url: Some(url),
+                        mimetype: Some(mime.clone()),
+                        file_sha256: Some(hashes.file_sha256.to_vec().into()),
+                        file_length: Some(hashes.plain_len),
+                        media_key: Some(media_key.to_vec().into()),
+                        file_enc_sha256: Some(hashes.file_enc_sha256.to_vec().into()),
+                        direct_path: Some(direct_path),
+                        media_key_timestamp: Some(now),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                format!("[Audio: {file_name}]"),
+            ),
+            _ => (
+                E2eMessage {
+                    document_message: Some(Box::new(DocumentMessage {
+                        url: Some(url),
+                        mimetype: Some(mime.clone()),
+                        title: Some(file_name.clone()),
+                        file_name: Some(file_name.clone()),
+                        file_sha256: Some(hashes.file_sha256.to_vec().into()),
+                        file_length: Some(hashes.plain_len),
+                        media_key: Some(media_key.to_vec().into()),
+                        file_enc_sha256: Some(hashes.file_enc_sha256.to_vec().into()),
+                        direct_path: Some(direct_path),
+                        media_key_timestamp: Some(now),
+                        caption: caption.map(str::to_string),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                format!("[Dokumen: {file_name}]"),
+            ),
         };
 
-        let stanza =
-            build_encrypted_message_stanza(&msg_id, &to_jid, enc_type, ciphertext, now, None);
-        transport.send_node(&stanza).await?;
+        let msg_id = self.next_stanza_id();
+        let stored = StoredMessage {
+            id: msg_id.clone(),
+            chat_jid: to_jid.bare_string(),
+            sender_jid: my_jid,
+            from_me: true,
+            timestamp: now,
+            seq: self.msg_counter.load(Ordering::Relaxed) as i64,
+            msg_type: ui_msg_type.to_string(),
+            body_text: Some(body_text),
+            reply_to_id: None,
+            status: MessageStatus::Pending,
+            raw_media_meta: None,
+        };
 
-        self.emit(ClientEvent::MessageReceived(UiMessage::from(stored)));
+        self.encrypt_and_send_e2e_message(
+            transport,
+            &identity,
+            &to_jid,
+            proto_msg,
+            &msg_id,
+            "media",
+            Some(wa_media_label),
+            now,
+            &stored,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn encrypt_and_send_e2e_message(
+        &mut self,
+        transport: &mut WaTransport,
+        identity: &StoredDeviceIdentity,
+        to_jid: &Jid,
+        proto_msg: E2eMessage,
+        msg_id: &str,
+        stanza_type: &str,
+        media_type: Option<&str>,
+        timestamp: i64,
+        stored: &StoredMessage,
+    ) -> Result<(), ClientError> {
+        let my_jid: Jid = identity
+            .jid
+            .as_deref()
+            .unwrap_or("me@s.whatsapp.net")
+            .parse()
+            .unwrap_or_else(|_| Jid::user("me"));
+        let my_bare = my_jid.bare_string();
+
+        if to_jid.is_group() {
+            let group_bare = to_jid.bare_string();
+            let mut chat_title = group_bare.clone();
+            let mut group_members = Vec::new();
+            if self.config.use_usync {
+                let iq_id = self.next_stanza_id();
+                if let Ok(resp) = self
+                    .send_iq_and_wait(transport, build_group_info_iq(&iq_id, to_jid))
+                    .await
+                    && let Ok((subj, members)) = parse_group_info_response(&resp)
+                {
+                    if let Some(s) = subj {
+                        chat_title = s;
+                    }
+                    group_members = members;
+                }
+            }
+
+            let mut sk = self
+                .store
+                .load_sender_key(&group_bare, &my_bare)?
+                .unwrap_or_else(|| SenderKeyState::generate(rand::random::<u32>()));
+
+            let mut participant_encs = Vec::new();
+            let mut has_pkmsg = false;
+            let mut distributed_targets = Vec::new();
+
+            if !group_members.is_empty() {
+                let devices = self.resolve_device_targets(transport, &group_members, &my_jid).await;
+                let pending_devs: Vec<Jid> = devices
+                    .into_iter()
+                    .filter(|d| {
+                        !self
+                            .store
+                            .is_sender_key_distributed(
+                                &group_bare,
+                                &my_bare,
+                                &d.bare_string(),
+                                d.device,
+                                sk.key_id,
+                            )
+                            .unwrap_or(false)
+                    })
+                    .collect();
+
+                if !pending_devs.is_empty() {
+                    let dist_proto = E2eMessage {
+                        sender_key_distribution_message: Some(SenderKeyDistributionMessage {
+                            group_id: Some(group_bare.clone()),
+                            axolotl_sender_key_distribution_message: Some(
+                                sk.to_distribution_bytes().into(),
+                            ),
+                        }),
+                        ..Default::default()
+                    };
+                    let dist_plain = pad_wa_message(&dist_proto.encode_to_vec());
+                    let bundles = self
+                        .fetch_missing_prekey_bundles(transport, &pending_devs)
+                        .await?;
+                    for dev in pending_devs {
+                        if let Ok((enc_type, ct, sess)) =
+                            self.encrypt_for_target_device(identity, &dev, &dist_plain, &bundles)
+                        {
+                            if enc_type == "pkmsg" {
+                                has_pkmsg = true;
+                            }
+                            self.store
+                                .save_session(&dev.bare_string(), dev.device, &sess)?;
+                            participant_encs.push((dev.clone(), enc_type, ct));
+                            distributed_targets.push(dev);
+                        }
+                    }
+                }
+            }
+
+            let plaintext = pad_wa_message(&proto_msg.encode_to_vec());
+            let sk_ct = sk.encrypt(&plaintext)?;
+            self.store.save_sender_key(&group_bare, &my_bare, &sk)?;
+            self.store.insert_message(&chat_title, stored, false)?;
+
+            let stanza = if participant_encs.is_empty() {
+                build_encrypted_message_stanza(msg_id, to_jid, "skmsg", sk_ct, timestamp, media_type)
+            } else {
+                let dev_id_blob = if has_pkmsg {
+                    identity.adv_signed_identity_blob.clone()
+                } else {
+                    None
+                };
+                build_participants_message_stanza(
+                    msg_id,
+                    to_jid,
+                    stanza_type,
+                    timestamp,
+                    participant_encs,
+                    Some(sk_ct),
+                    media_type,
+                    dev_id_blob,
+                    None,
+                )
+            };
+            transport.send_node(&stanza).await?;
+
+            for dev in distributed_targets {
+                let _ = self.store.mark_sender_key_distributed(
+                    &group_bare,
+                    &my_bare,
+                    &dev.bare_string(),
+                    dev.device,
+                    sk.key_id,
+                );
+            }
+        } else {
+            let targets = if self.config.use_usync {
+                let mut query_users = vec![to_jid.to_bare()];
+                if my_bare != to_jid.bare_string() {
+                    query_users.push(my_jid.to_bare());
+                }
+                let devs = self
+                    .resolve_device_targets(transport, &query_users, &my_jid)
+                    .await;
+                if devs.is_empty() {
+                    vec![to_jid.clone()]
+                } else {
+                    devs
+                }
+            } else {
+                vec![to_jid.clone()]
+            };
+
+            let bundles = self
+                .fetch_missing_prekey_bundles(transport, &targets)
+                .await?;
+            let phash = compute_phash(&targets);
+            let bare = to_jid.bare_string();
+
+            if targets.len() == 1 && !self.config.use_usync {
+                let dev = &targets[0];
+                let pt = pad_wa_message(&proto_msg.encode_to_vec());
+                let (etype, cbytes, session) =
+                    self.encrypt_for_target_device(identity, dev, &pt, &bundles)?;
+                self.store
+                    .commit_outgoing_signal_message(&bare, dev.device, &session, &bare, stored)?;
+                let stanza = build_encrypted_message_stanza(
+                    msg_id,
+                    to_jid,
+                    etype,
+                    cbytes,
+                    timestamp,
+                    media_type,
+                );
+                transport.send_node(&stanza).await?;
+            } else {
+                let mut participant_encs = Vec::new();
+                let mut has_pkmsg = false;
+                for dev in &targets {
+                    let is_own_device = dev.bare_string() == my_bare;
+                    let payload_proto = if is_own_device {
+                        E2eMessage {
+                            device_sent_message: Some(Box::new(DeviceSentMessage {
+                                destination_jid: Some(bare.clone()),
+                                message: Some(Box::new(proto_msg.clone())),
+                                phash: Some(phash.clone()),
+                            })),
+                            ..Default::default()
+                        }
+                    } else {
+                        proto_msg.clone()
+                    };
+                    let pt = pad_wa_message(&payload_proto.encode_to_vec());
+                    match self.encrypt_for_target_device(identity, dev, &pt, &bundles) {
+                        Ok((etype, ct, session)) => {
+                            if etype == "pkmsg" {
+                                has_pkmsg = true;
+                            }
+                            self.store
+                                .save_session(&dev.bare_string(), dev.device, &session)?;
+                            participant_encs.push((dev.clone(), etype, ct));
+                        }
+                        Err(e) => {
+                            warn!("skipping device {} due to encrypt error: {e}", dev);
+                        }
+                    }
+                }
+                if participant_encs.is_empty() {
+                    return Err(ClientError::Protocol(format!(
+                        "no encryptable devices found for {bare}"
+                    )));
+                }
+                self.store.insert_message(&bare, stored, false)?;
+                let dev_id_blob = if has_pkmsg {
+                    identity.adv_signed_identity_blob.clone()
+                } else {
+                    None
+                };
+                let stanza = build_participants_message_stanza(
+                    msg_id,
+                    &to_jid.to_bare(),
+                    stanza_type,
+                    timestamp,
+                    participant_encs,
+                    None,
+                    media_type,
+                    dev_id_blob,
+                    Some(&phash),
+                );
+                transport.send_node(&stanza).await?;
+            }
+        }
+
+        self.emit(ClientEvent::MessageReceived(UiMessage::from(stored.clone())));
         if let Ok(chats) = self.store.list_chats(100, false) {
             self.emit(ClientEvent::ChatListUpdated(chats));
         }
         Ok(())
+    }
+
+    async fn resolve_device_targets(
+        &mut self,
+        transport: &mut WaTransport,
+        users: &[Jid],
+        my_jid: &Jid,
+    ) -> Vec<Jid> {
+        if !self.config.use_usync || users.is_empty() {
+            return Vec::new();
+        }
+        let iq_id = self.next_stanza_id();
+        let sid = self.next_stanza_id();
+        let iq = build_usync_devices_iq(&iq_id, &sid, users);
+        match self.send_iq_and_wait(transport, iq).await {
+            Ok(resp) => match parse_usync_devices_response(&resp) {
+                Ok(devs) => devs
+                    .into_iter()
+                    .filter(|d| !(d.user == my_jid.user && d.device == my_jid.device))
+                    .collect(),
+                Err(e) => {
+                    warn!("usync parse failed: {e}");
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                warn!("usync query failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn fetch_missing_prekey_bundles(
+        &mut self,
+        transport: &mut WaTransport,
+        targets: &[Jid],
+    ) -> Result<HashMap<String, PreKeyBundle>, ClientError> {
+        let mut missing = Vec::new();
+        for dev in targets {
+            if self
+                .store
+                .load_session(&dev.bare_string(), dev.device)?
+                .is_none()
+            {
+                missing.push(dev.clone());
+            }
+        }
+        let mut map = HashMap::new();
+        if missing.is_empty() {
+            return Ok(map);
+        }
+        let iq_id = self.next_stanza_id();
+        let iq = build_multi_prekey_query_iq(&iq_id, &missing);
+        let resp = self.send_iq_and_wait(transport, iq).await?;
+        for (jid, bundle) in parse_multi_prekey_bundle_response(&resp)? {
+            map.insert(jid.to_string(), bundle);
+        }
+        Ok(map)
+    }
+
+    fn encrypt_for_target_device(
+        &self,
+        identity: &StoredDeviceIdentity,
+        dev: &Jid,
+        padded_plaintext: &[u8],
+        fetched_bundles: &HashMap<String, PreKeyBundle>,
+    ) -> Result<(&'static str, Vec<u8>, SessionState), ClientError> {
+        let bare = dev.bare_string();
+        let (session, ct) = if let Some(mut existing) = self.store.load_session(&bare, dev.device)? {
+            let ct = existing.encrypt(&identity.identity_dh_pub, padded_plaintext)?;
+            (existing, ct)
+        } else {
+            let bundle = fetched_bundles
+                .get(&dev.to_string())
+                .or_else(|| fetched_bundles.get(&bare))
+                .ok_or_else(|| {
+                    ClientError::Protocol(format!("missing prekey bundle for {dev}"))
+                })?;
+            let signal_id = identity.to_signal_identity();
+            SessionState::initiate_x3dh_and_encrypt(&signal_id, bundle, padded_plaintext)?
+        };
+        let (etype, cbytes) = match ct {
+            SignalCiphertext::PreKey(b) => ("pkmsg", b),
+            SignalCiphertext::Whisper(b) => ("msg", b),
+        };
+        Ok((etype, cbytes, session))
     }
 
     async fn upload_unuploaded_prekeys(
@@ -603,10 +1083,32 @@ impl ClientEngine {
         let max_id = prekeys.last().map(|p| p.id).unwrap_or(0);
         let iq_id = self.next_stanza_id();
         let iq = build_prekey_upload_iq(&iq_id, &identity, &spk, &prekeys);
+        self.pending_prekey_uploads.insert(iq_id, max_id);
         transport.send_node(&iq).await?;
-        self.store.mark_prekeys_uploaded(max_id)?;
-        info!("uploaded {} prekeys to WhatsApp server", prekeys.len());
+        info!("sent {} prekeys to WhatsApp server", prekeys.len());
         Ok(())
+    }
+
+    async fn trigger_app_state_sync(&mut self, transport: &mut WaTransport) {
+        if !self.config.use_usync {
+            return;
+        }
+        for &col in APP_STATE_COLLECTIONS {
+            let ver = self
+                .store
+                .load_app_state_version(col)
+                .ok()
+                .flatten()
+                .map(|v| v.version)
+                .unwrap_or(0);
+            let iq_id = self.next_stanza_id();
+            self.pending_app_state_iqs.insert(iq_id.clone());
+            let iq = build_app_state_sync_iq(&iq_id, col, ver, ver == 0);
+            if let Err(e) = transport.send_node(&iq).await {
+                warn!("failed sending app state sync IQ for {col}: {e}");
+                self.pending_app_state_iqs.remove(&iq_id);
+            }
+        }
     }
 
     async fn handle_incoming_node(
@@ -626,7 +1128,7 @@ impl ClientEngine {
             "message" => self.handle_incoming_message(transport, &node).await?,
             "ack" => self.handle_ack(&node)?,
             "receipt" => self.handle_receipt(&node)?,
-            "notification" => self.handle_notification(&node)?,
+            "notification" => self.handle_notification(transport, &node).await?,
             "ib" => {
                 if let Some(off) = node.find_child("offline") {
                     debug!("offline sync completed: count={:?}", off.get_attr_str("count"));
@@ -649,6 +1151,36 @@ impl ClientEngine {
             && let Some(waiter) = self.pending_iqs.remove(&iq_id)
         {
             let _ = waiter.send(node);
+            return Ok(());
+        }
+
+        if let Some(max_id) = self.pending_prekey_uploads.remove(&iq_id) {
+            if iq_type == "result" {
+                self.store.mark_prekeys_uploaded(max_id)?;
+                info!("confirmed prekey upload up to id {max_id}");
+            } else {
+                warn!("server rejected prekey upload: {iq_type}");
+            }
+            return Ok(());
+        }
+
+        if self.pending_app_state_iqs.remove(&iq_id) {
+            if iq_type == "result" {
+                let http = self.http.clone();
+                let store = self.store.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    match process_app_state_sync_response(&http, &store, &node).await {
+                        Ok(n) if n > 0 => {
+                            if let Ok(chats) = store.list_chats(100, false) {
+                                let _ = tx.send(ClientEvent::ChatListUpdated(chats));
+                            }
+                        }
+                        Err(e) => warn!("app state sync parse failed: {e}"),
+                        _ => {}
+                    }
+                });
+            }
             return Ok(());
         }
 
@@ -744,7 +1276,6 @@ impl ClientEngine {
             jid: device_jid,
             push_name: identity.push_name,
         });
-        self.emit(ClientEvent::ConnectionStateChanged(ConnectionState::Connected));
         Ok(())
     }
 
@@ -766,13 +1297,20 @@ impl ClientEngine {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
-        let Some(enc_node) = node.find_child("enc") else {
+        let mut enc_nodes: Vec<&Node> = node
+            .children_nodes()
+            .iter()
+            .filter(|n| n.tag == "enc")
+            .collect();
+        if enc_nodes.is_empty() {
             return Ok(());
-        };
-        let enc_type = enc_node.get_attr_str("type").unwrap_or_default();
-        let ct_bytes = enc_node
-            .content_bytes()
-            .ok_or_else(|| ClientError::Protocol("enc node missing ciphertext".into()))?;
+        }
+        // Process pkmsg/msg before skmsg when a group message bundles sender key distribution + payload.
+        enc_nodes.sort_by_key(|n| match n.get_attr_str("type").as_deref() {
+            Some("pkmsg") => 0,
+            Some("msg") => 1,
+            _ => 2,
+        });
 
         let identity = self
             .store
@@ -781,89 +1319,141 @@ impl ClientEngine {
         let signal_id = identity.to_signal_identity();
         let chat_bare = from_jid.bare_string();
         let sender_bare = sender_jid.bare_string();
+        let my_bare = identity
+            .jid
+            .as_deref()
+            .and_then(|s| s.parse::<Jid>().ok())
+            .map(|j| j.bare_string());
+        let my_lid_bare = identity
+            .lid
+            .as_deref()
+            .and_then(|s| s.parse::<Jid>().ok())
+            .map(|j| j.bare_string());
 
-        let decrypt_res = match enc_type.as_str() {
-            "pkmsg" => self.decrypt_pkmsg(&signal_id, &sender_bare, sender_jid.device, ct_bytes),
-            "msg" => self.decrypt_whisper(&signal_id, &sender_bare, sender_jid.device, ct_bytes),
-            "skmsg" => self.decrypt_skmsg(&chat_bare, &sender_bare, ct_bytes),
-            other => Err(ClientError::Protocol(format!("unsupported enc type: {other}"))),
-        };
+        let mut any_from_me = false;
+        let mut need_app_state_sync = false;
 
-        let (raw_plaintext, session_update) = match decrypt_res {
-            Ok(ok) => {
-                self.retry_counts.remove(&msg_id);
-                ok
-            }
-            Err(e) => {
-                let count = self.retry_counts.entry(msg_id.clone()).or_insert(0);
-                if *count < MAX_DECRYPT_RETRIES {
-                    *count += 1;
-                    let retry =
-                        build_retry_receipt_node(&from_jid, &msg_id, *count, identity.registration_id);
-                    let _ = transport.send_node(&retry).await;
-                }
-                return Err(e);
-            }
-        };
+        for enc_node in enc_nodes {
+            let enc_type = enc_node.get_attr_str("type").unwrap_or_default();
+            let ct_bytes = enc_node
+                .content_bytes()
+                .ok_or_else(|| ClientError::Protocol("enc node missing ciphertext".into()))?;
 
-        let unpadded = unpad_wa_message(&raw_plaintext);
-        let e2e = E2eMessage::decode(unpadded)
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
-
-        if let Some(sk_dist) = &e2e.sender_key_distribution_message
-            && let (Some(gid), Some(dist_bytes)) = (
-                &sk_dist.group_id,
-                &sk_dist.axolotl_sender_key_distribution_message,
-            )
-            && let Ok(sk_state) = SenderKeyState::from_distribution_bytes(dist_bytes)
-        {
-            let _ = self.store.save_sender_key(gid, &sender_bare, &sk_state);
-        }
-
-        if let Some(proto_msg) = &e2e.protocol_message {
-            self.handle_protocol_message(proto_msg)?;
-        }
-
-        let (msg_type, body_text, reply_to_id, raw_media_meta) =
-            extract_ui_content(&msg_id, &e2e);
-
-        if body_text.is_some() || raw_media_meta.is_some() {
-            let stored = StoredMessage {
-                id: msg_id.clone(),
-                chat_jid: chat_bare.clone(),
-                sender_jid: sender_bare.clone(),
-                from_me: false,
-                timestamp,
-                seq: self.msg_counter.fetch_add(1, Ordering::Relaxed) as i64,
-                msg_type,
-                body_text,
-                reply_to_id,
-                status: MessageStatus::Delivered,
-                raw_media_meta,
+            let decrypt_res = match enc_type.as_str() {
+                "pkmsg" => self.decrypt_pkmsg(&signal_id, &sender_bare, sender_jid.device, ct_bytes),
+                "msg" => self.decrypt_whisper(&signal_id, &sender_bare, sender_jid.device, ct_bytes),
+                "skmsg" => self.decrypt_skmsg(&chat_bare, &sender_bare, ct_bytes),
+                other => Err(ClientError::Protocol(format!(
+                    "unsupported enc type: {other}"
+                ))),
             };
 
-            if let Some((sess, used_opk)) = session_update {
-                self.store.commit_incoming_signal_message(
-                    &sender_bare,
-                    sender_jid.device,
-                    &sess,
-                    used_opk,
-                    &chat_bare,
-                    &stored,
-                )?;
-                let _ = self.store.ensure_prekeys(10, 50);
-            } else {
-                self.store.insert_message(&chat_bare, &stored, true)?;
+            let (raw_plaintext, session_update) = match decrypt_res {
+                Ok(ok) => {
+                    self.retry_counts.remove(&msg_id);
+                    ok
+                }
+                Err(e) => {
+                    let count = self.retry_counts.entry(msg_id.clone()).or_insert(0);
+                    if *count < MAX_DECRYPT_RETRIES {
+                        *count += 1;
+                        let retry = build_retry_receipt_node(
+                            &from_jid,
+                            &msg_id,
+                            *count,
+                            identity.registration_id,
+                        );
+                        let _ = transport.send_node(&retry).await;
+                    }
+                    return Err(e);
+                }
+            };
+
+            // Always persist Signal ratchet state even if payload has no UI message (e.g. SKDM / ProtocolMessage).
+            if let Some((ref sess, used_opk)) = session_update {
+                self.store
+                    .save_session(&sender_bare, sender_jid.device, sess)?;
+                if let Some(pk_id) = used_opk {
+                    let _ = self.store.delete_prekey(pk_id);
+                    let _ = self.store.ensure_prekeys(10, 50);
+                }
             }
 
-            self.emit(ClientEvent::MessageReceived(UiMessage::from(stored)));
-            if let Ok(chats) = self.store.list_chats(100, false) {
-                self.emit(ClientEvent::ChatListUpdated(chats));
+            let unpadded = unpad_wa_message(&raw_plaintext);
+            let e2e =
+                E2eMessage::decode(unpadded).map_err(|e| ClientError::Protocol(e.to_string()))?;
+
+            if let Some(sk_dist) = &e2e.sender_key_distribution_message
+                && let (Some(gid), Some(dist_bytes)) = (
+                    &sk_dist.group_id,
+                    &sk_dist.axolotl_sender_key_distribution_message,
+                )
+                && let Ok(sk_state) = SenderKeyState::from_distribution_bytes(dist_bytes)
+            {
+                let _ = self.store.save_sender_key(gid, &sender_bare, &sk_state);
+            }
+
+            if let Some(proto_msg) = &e2e.protocol_message
+                && self.handle_protocol_message(proto_msg)?
+            {
+                need_app_state_sync = true;
+            }
+
+            let (effective_chat_bare, effective_from_me, effective_e2e) =
+                if let Some(dsm) = &e2e.device_sent_message
+                    && let Some(inner) = &dsm.message
+                {
+                    let dest_bare = dsm
+                        .destination_jid
+                        .as_deref()
+                        .and_then(|s| s.parse::<Jid>().ok())
+                        .map(|j| j.bare_string())
+                        .unwrap_or_else(|| chat_bare.clone());
+                    (dest_bare, true, inner.as_ref())
+                } else {
+                    let is_self = my_bare.as_deref() == Some(sender_bare.as_str())
+                        || my_lid_bare.as_deref() == Some(sender_bare.as_str());
+                    (chat_bare.clone(), is_self, &e2e)
+                };
+            if effective_from_me {
+                any_from_me = true;
+            }
+
+            let (msg_type, body_text, reply_to_id, raw_media_meta) =
+                extract_ui_content(&msg_id, effective_e2e);
+
+            if body_text.is_some() || raw_media_meta.is_some() {
+                let stored = StoredMessage {
+                    id: msg_id.clone(),
+                    chat_jid: effective_chat_bare.clone(),
+                    sender_jid: sender_bare.clone(),
+                    from_me: effective_from_me,
+                    timestamp,
+                    seq: self.msg_counter.fetch_add(1, Ordering::Relaxed) as i64,
+                    msg_type,
+                    body_text,
+                    reply_to_id,
+                    status: MessageStatus::Delivered,
+                    raw_media_meta,
+                };
+
+                self.store
+                    .insert_message(&effective_chat_bare, &stored, !effective_from_me)?;
+                self.emit(ClientEvent::MessageReceived(UiMessage::from(stored)));
+                if let Ok(chats) = self.store.list_chats(100, false) {
+                    self.emit(ClientEvent::ChatListUpdated(chats));
+                }
             }
         }
 
-        let receipt = build_receipt_node(&from_jid, &msg_id, None, participant_jid.as_ref());
+        let receipt_type = if any_from_me { Some("sender") } else { None };
+        let receipt =
+            build_receipt_node(&from_jid, &msg_id, receipt_type, participant_jid.as_ref());
         transport.send_node(&receipt).await?;
+
+        if need_app_state_sync {
+            self.trigger_app_state_sync(transport).await;
+        }
         Ok(())
     }
 
@@ -924,7 +1514,8 @@ impl ClientEngine {
         Ok((pt, None))
     }
 
-    fn handle_protocol_message(&self, proto: &ProtocolMessage) -> Result<(), ClientError> {
+    fn handle_protocol_message(&self, proto: &ProtocolMessage) -> Result<bool, ClientError> {
+        let mut got_app_state_keys = false;
         if let Some(share) = &proto.app_state_sync_key_share {
             for k in &share.keys {
                 if let (Some(id), Some(data)) = (&k.key_id, &k.key_data)
@@ -935,10 +1526,28 @@ impl ClientEngine {
                         raw,
                         data.timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp()),
                     )?;
+                    got_app_state_keys = true;
                 }
             }
         }
-        Ok(())
+
+        if let Some(hs_notif) = proto.history_sync_notification.clone() {
+            let http = self.http.clone();
+            let store = self.store.clone();
+            let tx = self.event_tx.clone();
+            tokio::spawn(async move {
+                match process_history_sync_notification(&http, &store, &hs_notif).await {
+                    Ok(count) => {
+                        info!("history sync imported {count} messages");
+                        if let Ok(chats) = store.list_chats(100, false) {
+                            let _ = tx.send(ClientEvent::ChatListUpdated(chats));
+                        }
+                    }
+                    Err(e) => warn!("history sync failed: {e}"),
+                }
+            });
+        }
+        Ok(got_app_state_keys)
     }
 
     fn handle_ack(&self, node: &Node) -> Result<(), ClientError> {
@@ -968,87 +1577,70 @@ impl ClientEngine {
         Ok(())
     }
 
-    fn handle_notification(&self, node: &Node) -> Result<(), ClientError> {
+    async fn handle_notification(
+        &mut self,
+        transport: &mut WaTransport,
+        node: &Node,
+    ) -> Result<(), ClientError> {
         if let Some(sync_node) = node.find_child("sync") {
+            let mut needs_iq_collections = Vec::new();
             for col in sync_node.children_nodes() {
                 if col.tag == "collection" {
                     let name = col.get_attr_str("name").unwrap_or_else(|| "regular".into());
+                    let mut had_inline_patch = false;
                     for patch_node in col.children_nodes() {
                         if patch_node.tag == "patch"
                             && let Some(bytes) = patch_node.content_bytes()
                             && let Ok(patch) = SyncdPatch::decode(bytes)
                         {
+                            had_inline_patch = true;
                             let _ = apply_syncd_patch(&self.store, &name, &patch);
                         }
+                    }
+                    if !had_inline_patch {
+                        needs_iq_collections.push(name);
                     }
                 }
             }
             if let Ok(chats) = self.store.list_chats(100, false) {
                 self.emit(ClientEvent::ChatListUpdated(chats));
             }
+            if self.config.use_usync {
+                for col_name in needs_iq_collections {
+                    let ver = self
+                        .store
+                        .load_app_state_version(&col_name)
+                        .ok()
+                        .flatten()
+                        .map(|v| v.version)
+                        .unwrap_or(0);
+                    let iq_id = self.next_stanza_id();
+                    self.pending_app_state_iqs.insert(iq_id.clone());
+                    let iq = build_app_state_sync_iq(&iq_id, &col_name, ver, ver == 0);
+                    let _ = transport.send_node(&iq).await;
+                }
+            }
         }
         Ok(())
     }
 }
 
-fn extract_ui_content(
-    msg_id: &str,
-    e2e: &E2eMessage,
-) -> (String, Option<String>, Option<String>, Option<String>) {
-    if let Some(conv) = &e2e.conversation {
-        return ("text".to_string(), Some(conv.clone()), None, None);
+fn detect_media_kind(path: &Path) -> (MediaType, String, &'static str, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => (MediaType::Image, "image/png".into(), "image", "image"),
+        "jpg" | "jpeg" => (MediaType::Image, "image/jpeg".into(), "image", "image"),
+        "webp" => (MediaType::Image, "image/webp".into(), "image", "image"),
+        "ogg" | "opus" => (MediaType::Audio, "audio/ogg; codecs=opus".into(), "audio", "audio"),
+        "mp3" => (MediaType::Audio, "audio/mpeg".into(), "audio", "audio"),
+        "m4a" => (MediaType::Audio, "audio/mp4".into(), "audio", "audio"),
+        "pdf" => (MediaType::Document, "application/pdf".into(), "document", "document"),
+        _ => (MediaType::Document, "application/octet-stream".into(), "document", "document"),
     }
-    if let Some(ext) = &e2e.extended_text_message {
-        let reply_to = ext.context_info.as_ref().and_then(|c| c.stanza_id.clone());
-        return ("text".to_string(), ext.text.clone(), reply_to, None);
-    }
-    if let Some(img) = &e2e.image_message {
-        let spec = MediaDownloadSpec {
-            msg_id: msg_id.to_string(),
-            url: img.url.clone().unwrap_or_default(),
-            media_key: img.media_key.as_ref().map(|b| b.to_vec()).unwrap_or_default(),
-            media_type: "image".to_string(),
-            file_sha256: img.file_sha256.as_ref().map(|b| b.to_vec()),
-            mime: img.mimetype.clone(),
-            file_name: None,
-        };
-        let meta = serde_json::to_string(&spec).ok();
-        let caption = img.caption.clone().or_else(|| Some("[Gambar]".to_string()));
-        return ("image".to_string(), caption, None, meta);
-    }
-    if let Some(doc) = &e2e.document_message {
-        let spec = MediaDownloadSpec {
-            msg_id: msg_id.to_string(),
-            url: doc.url.clone().unwrap_or_default(),
-            media_key: doc.media_key.as_ref().map(|b| b.to_vec()).unwrap_or_default(),
-            media_type: "document".to_string(),
-            file_sha256: doc.file_sha256.as_ref().map(|b| b.to_vec()),
-            mime: doc.mimetype.clone(),
-            file_name: doc.file_name.clone(),
-        };
-        let meta = serde_json::to_string(&spec).ok();
-        let label = doc
-            .file_name
-            .clone()
-            .map(|n| format!("[Dokumen: {n}]"))
-            .or_else(|| doc.caption.clone())
-            .or_else(|| Some("[Dokumen]".to_string()));
-        return ("document".to_string(), label, None, meta);
-    }
-    if let Some(aud) = &e2e.audio_message {
-        let spec = MediaDownloadSpec {
-            msg_id: msg_id.to_string(),
-            url: aud.url.clone().unwrap_or_default(),
-            media_key: aud.media_key.as_ref().map(|b| b.to_vec()).unwrap_or_default(),
-            media_type: "audio".to_string(),
-            file_sha256: aud.file_sha256.as_ref().map(|b| b.to_vec()),
-            mime: aud.mimetype.clone(),
-            file_name: None,
-        };
-        let meta = serde_json::to_string(&spec).ok();
-        return ("audio".to_string(), Some("[Audio/VN]".to_string()), None, meta);
-    }
-    ("system".to_string(), None, None, None)
 }
 
 /// Exponential backoff with +/-20% jitter capped at `max_ms`.

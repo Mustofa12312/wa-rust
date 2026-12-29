@@ -242,9 +242,11 @@ pub async fn upload_encrypted_media_to_mms(
         )));
     }
 
-    let parsed: MmsUploadResponse = res
-        .json()
+    let body_bytes = res
+        .bytes()
         .await
+        .map_err(|e| ClientError::Media(format!("MMS response read failed: {e}")))?;
+    let parsed: MmsUploadResponse = serde_json::from_slice(&body_bytes)
         .map_err(|e| ClientError::Media(format!("MMS response JSON invalid: {e}")))?;
     let final_url = parsed
         .url

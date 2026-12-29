@@ -281,6 +281,12 @@ impl WaStore {
         }
     }
 
+    pub fn delete_prekey(&self, id: u32) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM prekeys WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn load_session(&self, jid: &str, device_id: u16) -> Result<Option<SessionState>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn

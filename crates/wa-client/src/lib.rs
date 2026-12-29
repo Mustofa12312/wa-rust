@@ -277,6 +277,7 @@ mod tests {
         cfg.initial_backoff_ms = 50;
         cfg.max_backoff_ms = 100;
         cfg.verify_noise_cert = false; // mock server uses dummy cert payload
+        cfg.use_usync = false; // single-device mock server without usync handler
 
         let (handle, join) = spawn_client(cfg).unwrap();
         let mut rx = handle.subscribe();
@@ -492,6 +493,299 @@ mod tests {
         .expect("live handshake failed");
 
         assert!(qr.contains(','));
+        handle.send_command(ClientCommand::Shutdown).await.unwrap();
+        let _ = join.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mock_md_fanout_group_skdm_and_encrypted_app_state_sync() {
+        let dir = std::env::temp_dir().join(format!("wa_client_md_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = wa_store::WaStore::open(&dir.join("wa.db")).unwrap();
+
+        // Test encrypted AppState SyncdPatch decryption
+        let app_key = [0x99u8; 32];
+        let app_key_id = b"\x0A\x0B\x0C\x0D";
+        store.save_app_state_key(app_key_id, &app_key, 1735300000).unwrap();
+
+        let peer_jid = "628777111222@s.whatsapp.net";
+        store.ensure_chat_exists(peer_jid, peer_jid).unwrap();
+        let action = SyncActionData {
+            index: Some(format!("[\"contact\",\"{peer_jid}\"]").into_bytes().into()),
+            value: Some(SyncActionValue {
+                timestamp: Some(1735300200),
+                contact_action: Some(ContactAction {
+                    full_name: Some("Ahmad Real".to_string()),
+                    first_name: Some("Ahmad".to_string()),
+                    lid_jid: None,
+                }),
+                ..Default::default()
+            }),
+            padding: None,
+            version: Some(1),
+        };
+        let enc_blob = wa_crypto::encrypt_syncd_value(
+            &app_key,
+            app_key_id,
+            false,
+            &action.encode_to_vec(),
+        )
+        .unwrap();
+        let patch = SyncdPatch {
+            version: Some(SyncdVersion { version: Some(2) }),
+            key_id: Some(wa_proto::syncd::KeyId {
+                id: Some(app_key_id.to_vec().into()),
+            }),
+            mutations: vec![SyncdMutation {
+                operation: Some(SyncdOperation::Set as i32),
+                record: Some(SyncdRecord {
+                    index: Some(SyncdIndex {
+                        blob: Some(format!("[\"contact\",\"{peer_jid}\"]").into_bytes().into()),
+                    }),
+                    value: Some(SyncdValue {
+                        blob: Some(enc_blob.into()),
+                    }),
+                    key_id: None,
+                }),
+            }],
+            ..Default::default()
+        };
+        let applied = sync::apply_syncd_patch(&store, "critical_block", &patch).unwrap();
+        assert_eq!(applied, 1);
+        let chats = store.list_chats(10, false).unwrap();
+        assert_eq!(chats[0].title, "Ahmad Real");
+        drop(store);
+
+        // Pre-seed paired identity for MD fan-out mock server
+        let store2 = wa_store::WaStore::open(&dir.join("wa.db")).unwrap();
+        let mut my_id = store2.get_or_init_device_identity("wa-rust-md").unwrap();
+        my_id.jid = Some("628111000111:1@s.whatsapp.net".to_string());
+        my_id.paired_at = Some(1735300000);
+        store2.save_device_identity(&my_id).unwrap();
+        store2.mark_prekeys_uploaded(50).unwrap();
+        drop(store2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_priv, _) = generate_noise_keypair().unwrap();
+
+        let recip_primary_id = IdentityKeyPair::generate(4001);
+        let recip_comp_id = IdentityKeyPair::generate(4002);
+        let own_primary_id = IdentityKeyPair::generate(4003);
+
+        let recip_primary_spk = wa_crypto::SignedPreKeyRecord::generate(1, &recip_primary_id, 1);
+        let recip_comp_spk = wa_crypto::SignedPreKeyRecord::generate(1, &recip_comp_id, 1);
+        let own_primary_spk = wa_crypto::SignedPreKeyRecord::generate(1, &own_primary_id, 1);
+
+        let rp_id_pub = recip_primary_id.dh.public;
+        let rc_id_pub = recip_comp_id.dh.public;
+        let op_id_pub = own_primary_id.dh.public;
+
+        let rp_spk_pub = recip_primary_spk.keypair.public;
+        let rc_spk_pub = recip_comp_spk.keypair.public;
+        let op_spk_pub = own_primary_spk.keypair.public;
+
+        let rp_spk_sig = recip_primary_spk.signature.clone();
+        let rc_spk_sig = recip_comp_spk.signature.clone();
+        let op_spk_sig = own_primary_spk.signature.clone();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let mut fb = FrameBuffer::new();
+            let mut hs = NoiseHandshake::new_responder(&server_priv).unwrap();
+            let first = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(b) => b,
+                _ => unreachable!(),
+            };
+            fb.push(&first[4..]);
+            let ch = fb.next_frame().unwrap().unwrap();
+            let sh = hs.respond_server_hello(&ch, b"cert").unwrap();
+            ws.send(WsMessage::Binary(encode_frame(&sh, None).unwrap()))
+                .await
+                .unwrap();
+            let cf_pkt = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(b) => b,
+                _ => unreachable!(),
+            };
+            fb.push(&cf_pkt);
+            let cf = fb.next_frame().unwrap().unwrap();
+            let (_, mut tr) = hs.complete_server(&cf).unwrap();
+
+            let succ = Node::new("success");
+            ws.send(WsMessage::Binary(
+                encode_frame(&tr.encrypt(&marshal(&succ, false).unwrap()).unwrap(), None)
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let mut saw_md_participants = false;
+            let mut saw_group_skdm = false;
+
+            while !saw_md_participants || !saw_group_skdm {
+                let pkt = match ws.next().await.unwrap().unwrap() {
+                    WsMessage::Binary(b) => b,
+                    _ => continue,
+                };
+                fb.push(&pkt);
+                while let Some(raw) = fb.next_frame().unwrap() {
+                    let node = unmarshal(&tr.decrypt(&raw).unwrap()).unwrap();
+                    if node.tag == "iq" {
+                        let iq_id = node.get_attr_str("id").unwrap();
+                        let xmlns = node.get_attr_str("xmlns").unwrap_or_default();
+                        if xmlns == "usync" {
+                            let list = node.find_child("usync").unwrap().find_child("list").unwrap();
+                            let mut resp_users = Vec::new();
+                            for u in list.children_nodes() {
+                                let jid = u.get_attr_jid("jid").unwrap();
+                                let devs = if jid.user == "628777111222" {
+                                    vec![
+                                        Node::new("device").attr("id", "0"),
+                                        Node::new("device").attr("id", "1"),
+                                    ]
+                                } else {
+                                    vec![Node::new("device").attr("id", "0")]
+                                };
+                                resp_users.push(Node::new("user").attr_jid("jid", jid).children(vec![
+                                    Node::new("devices").children(vec![Node::new("device-list").children(devs)]),
+                                ]));
+                            }
+                            let resp = Node::new("iq").attr("id", iq_id).attr("type", "result").children(vec![
+                                Node::new("usync").children(vec![Node::new("list").children(resp_users)]),
+                            ]);
+                            ws.send(WsMessage::Binary(
+                                encode_frame(&tr.encrypt(&marshal(&resp, false).unwrap()).unwrap(), None).unwrap(),
+                            ))
+                            .await
+                            .unwrap();
+                        } else if xmlns == "encrypt" && node.get_attr_str("type").as_deref() == Some("get") {
+                            let req_users = node.find_child("key").unwrap().children_nodes();
+                            let mut out_users = Vec::new();
+                            for u in req_users {
+                                let j = u.get_attr_jid("jid").unwrap();
+                                let (reg, idp, spkp, sig) = if j.user == "628777111222" && j.device == 0 {
+                                    (4001u32, rp_id_pub, rp_spk_pub, rp_spk_sig.clone())
+                                } else if j.user == "628777111222" && j.device == 1 {
+                                    (4002u32, rc_id_pub, rc_spk_pub, rc_spk_sig.clone())
+                                } else {
+                                    (4003u32, op_id_pub, op_spk_pub, op_spk_sig.clone())
+                                };
+                                out_users.push(Node::new("user").attr_jid("jid", j).children(vec![
+                                    Node::new("registration").bytes(reg.to_be_bytes().to_vec()),
+                                    Node::new("identity").bytes(idp.to_vec()),
+                                    Node::new("skey").children(vec![
+                                        Node::new("id").bytes(1u32.to_be_bytes()[1..4].to_vec()),
+                                        Node::new("value").bytes(spkp.to_vec()),
+                                        Node::new("signature").bytes(sig),
+                                    ]),
+                                ]));
+                            }
+                            let resp = Node::new("iq").attr("id", iq_id).attr("type", "result").children(vec![
+                                Node::new("list").children(out_users),
+                            ]);
+                            ws.send(WsMessage::Binary(
+                                encode_frame(&tr.encrypt(&marshal(&resp, false).unwrap()).unwrap(), None).unwrap(),
+                            ))
+                            .await
+                            .unwrap();
+                        } else if xmlns == "w:g2" {
+                            let resp = Node::new("iq").attr("id", iq_id).attr("type", "result").children(vec![
+                                Node::new("group").attr("subject", "Grup Test MD").children(vec![
+                                    Node::new("participant").attr_jid("jid", Jid::user("628777111222")),
+                                ]),
+                            ]);
+                            ws.send(WsMessage::Binary(
+                                encode_frame(&tr.encrypt(&marshal(&resp, false).unwrap()).unwrap(), None).unwrap(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                    } else if node.tag == "message" {
+                        let to = node.get_attr_jid("to").unwrap();
+                        if to.is_group() {
+                            let sk_enc = node.find_child("enc").unwrap();
+                            assert_eq!(sk_enc.get_attr_str("type").as_deref(), Some("skmsg"));
+                            let parts = node.find_child("participants").unwrap();
+                            assert!(parts.children_nodes().len() >= 2);
+                            saw_group_skdm = true;
+                        } else {
+                            let parts = node.find_child("participants").unwrap();
+                            // 2 recipient devices + 1 own primary device = 3
+                            assert_eq!(parts.children_nodes().len(), 3);
+                            let own_to = parts
+                                .children_nodes()
+                                .iter()
+                                .find(|n| n.get_attr_jid("jid").unwrap().user == "628111000111")
+                                .unwrap();
+                            let enc = own_to.find_child("enc").unwrap();
+                            let (_, pt, _) = SessionState::accept_x3dh_and_decrypt(
+                                &own_primary_id,
+                                &own_primary_spk,
+                                None,
+                                enc.content_bytes().unwrap(),
+                            )
+                            .unwrap();
+                            let dec = E2eMessage::decode(wa_crypto::unpad_wa_message(&pt)).unwrap();
+                            assert!(dec.device_sent_message.is_some());
+                            saw_md_participants = true;
+                        }
+                        let ack = Node::new("ack")
+                            .attr("id", node.get_attr_str("id").unwrap())
+                            .attr("class", "message");
+                        ws.send(WsMessage::Binary(
+                            encode_frame(&tr.encrypt(&marshal(&ack, false).unwrap()).unwrap(), None).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::with_data_dir(dir.clone());
+        cfg.ws_url = format!("ws://{addr}");
+        cfg.verify_noise_cert = false;
+        cfg.use_usync = true;
+
+        let (handle, join) = spawn_client(cfg).unwrap();
+        let mut rx = handle.subscribe();
+        handle.send_command(ClientCommand::Connect).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(ClientEvent::ConnectionStateChanged(ConnectionState::Connected)) = rx.recv().await {
+                    break;
+                }
+            }
+            handle
+                .send_command(ClientCommand::SendText {
+                    chat_jid: peer_jid.to_string(),
+                    text: "Tes Multi-Device!".to_string(),
+                    reply_to: None,
+                })
+                .await
+                .unwrap();
+            handle
+                .send_command(ClientCommand::SendText {
+                    chat_jid: "120363000111222@g.us".to_string(),
+                    text: "Tes Grup SKDM!".to_string(),
+                    reply_to: None,
+                })
+                .await
+                .unwrap();
+            let mut acks = 0;
+            while acks < 2 {
+                if let Ok(ClientEvent::MessageAckUpdated { status: MessageStatus::ServerAck, .. }) = rx.recv().await {
+                    acks += 1;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
         handle.send_command(ClientCommand::Shutdown).await.unwrap();
         let _ = join.await;
         let _ = std::fs::remove_dir_all(&dir);

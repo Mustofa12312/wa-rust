@@ -38,6 +38,15 @@ enum Commands {
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
     },
+    /// Send a single text message via an already paired session
+    Send {
+        /// Phone number (e.g. 628123456789) or full JID
+        target: String,
+        /// Message text
+        text: String,
+    },
+    /// Clear local pairing keys and Signal sessions to re-pair another device
+    Logout,
     /// Seed sample chats/messages locally to preview TUI navigation and pagination offline
     Demo,
 }
@@ -87,6 +96,14 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Commands::Send { target, text } => {
+            run_cli_send(&paths, &app_cfg, &target, &text).await?;
+        }
+        Commands::Logout => {
+            let store = WaStore::open(&paths.db_path)?;
+            store.clear_device_identity()?;
+            println!("Sesi perangkat & kunci lokal dihapus. Jalankan `wa-rust pair` untuk menautkan ulang.");
         }
         Commands::Demo => {
             seed_demo_data(&paths)?;
@@ -138,11 +155,10 @@ async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<(
                         println!("{}", render_qr_unicode(&qr));
                     }
                     Ok(ClientEvent::Paired { jid, push_name }) => {
-                        println!("Pairing berhasil! JID: {jid} ({push_name})");
-                        break;
+                        println!("Pairing terverifikasi untuk {jid} ({push_name}). Menyelesaikan reconnect...");
                     }
                     Ok(ClientEvent::ConnectionStateChanged(ConnectionState::Connected)) => {
-                        println!("Sesi aktif terhubung.");
+                        println!("Sesi aktif terhubung dan siap digunakan.");
                         break;
                     }
                     Ok(ClientEvent::Error(e)) => {
@@ -158,6 +174,71 @@ async fn run_cli_pair(paths: &XdgPaths, app_cfg: &config::AppConfig) -> Result<(
     handle.send_command(ClientCommand::Shutdown).await?;
     let _ = join.await;
     Ok(())
+}
+
+fn normalize_target_jid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') {
+        trimmed.to_string()
+    } else {
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        format!("{digits}@s.whatsapp.net")
+    }
+}
+
+async fn run_cli_send(
+    paths: &XdgPaths,
+    app_cfg: &config::AppConfig,
+    target: &str,
+    text: &str,
+) -> Result<()> {
+    let store = WaStore::open(&paths.db_path)?;
+    let Some(id) = store.load_device_identity()? else {
+        anyhow::bail!("Perangkat belum ditautkan. Jalankan `wa-rust pair` terlebih dahulu.");
+    };
+    if !id.is_paired() {
+        anyhow::bail!("Perangkat belum selesai pairing. Jalankan `wa-rust pair` terlebih dahulu.");
+    }
+    drop(store);
+
+    let chat_jid = normalize_target_jid(target);
+    let client_cfg = build_client_config(paths, app_cfg);
+    let (handle, join) = spawn_client(client_cfg)?;
+    let mut rx = handle.subscribe();
+    handle.send_command(ClientCommand::Connect).await?;
+
+    let mut sent = false;
+    let res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match rx.recv().await {
+                Ok(ClientEvent::ConnectionStateChanged(ConnectionState::Connected)) if !sent => {
+                    sent = true;
+                    handle
+                        .send_command(ClientCommand::SendText {
+                            chat_jid: chat_jid.clone(),
+                            text: text.to_string(),
+                            reply_to: None,
+                        })
+                        .await?;
+                }
+                Ok(ClientEvent::MessageAckUpdated { msg_id, status }) => {
+                    println!("Pesan terkirim ke {chat_jid} (id={msg_id}, status={status:?})");
+                    break;
+                }
+                Ok(ClientEvent::Error(e)) => {
+                    eprintln!("Error: {e}");
+                }
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+
+    let _ = handle.send_command(ClientCommand::Shutdown).await;
+    let _ = join.await;
+    res?
 }
 
 fn run_cli_status(paths: &XdgPaths) -> Result<()> {
