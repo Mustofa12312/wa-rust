@@ -3,12 +3,13 @@ use crate::media_client::{
     download_and_decrypt_media, upload_encrypted_media_to_mms, MediaDownloadSpec,
 };
 use crate::stanza::{
-    build_app_state_sync_iq, build_encrypted_message_stanza, build_group_info_iq,
+    build_active_iq, build_app_state_sync_iq, build_encrypted_message_stanza, build_group_info_iq,
     build_media_conn_iq, build_multi_prekey_query_iq, build_pair_success_ack,
-    build_participants_message_stanza, build_ping_iq, build_pong_iq, build_prekey_upload_iq,
-    build_receipt_node, build_retry_receipt_node, build_usync_devices_iq, compute_phash,
-    format_qr_payload, parse_group_info_response, parse_media_conn_response,
-    parse_multi_prekey_bundle_response, parse_usync_devices_response,
+    build_participants_message_stanza, build_participating_groups_iq, build_ping_iq, build_pong_iq,
+    build_prekey_upload_iq, build_presence_available, build_receipt_node, build_retry_receipt_node,
+    build_usync_devices_iq, compute_phash, format_qr_payload, parse_group_info_response,
+    parse_media_conn_response, parse_multi_prekey_bundle_response,
+    parse_participating_groups_response, parse_usync_devices_response,
 };
 use crate::sync::{
     apply_syncd_patch, extract_ui_content, process_app_state_sync_response,
@@ -114,6 +115,7 @@ struct ClientEngine {
     pending_iqs: HashMap<String, oneshot::Sender<Node>>,
     pending_app_state_iqs: HashSet<String>,
     pending_prekey_uploads: HashMap<String, u32>,
+    pending_groups_iqs: HashSet<String>,
     qr_refs: Vec<String>,
     qr_ref_index: usize,
 }
@@ -140,6 +142,7 @@ impl ClientEngine {
             pending_iqs: HashMap::new(),
             pending_app_state_iqs: HashSet::new(),
             pending_prekey_uploads: HashMap::new(),
+            pending_groups_iqs: HashSet::new(),
             qr_refs: Vec::new(),
             qr_ref_index: 0,
         }
@@ -226,6 +229,7 @@ impl ClientEngine {
                     self.pending_iqs.clear();
                     self.pending_app_state_iqs.clear();
                     self.pending_prekey_uploads.clear();
+                    self.pending_groups_iqs.clear();
                     self.qr_refs.clear();
                     self.qr_ref_index = 0;
 
@@ -365,7 +369,8 @@ impl ClientEngine {
             return None;
         }
         let code = node.get_attr_str("code").unwrap_or_default();
-        warn!("received stream:error code={code:?} attrs={:?}", node.attrs);
+        let children: Vec<&str> = node.children_nodes().iter().map(|c| c.tag.as_str()).collect();
+        warn!("received stream:error code={code:?} attrs={:?} children={children:?}", node.attrs);
         if code == "515" {
             return Some(SessionLoopOutcome::ImmediateReconnect);
         }
@@ -1143,21 +1148,52 @@ impl ClientEngine {
         match node.tag.as_str() {
             "iq" => self.handle_iq(transport, node).await?,
             "success" => {
+                info!("login <success/> received");
                 self.emit(ClientEvent::ConnectionStateChanged(ConnectionState::Connected));
+                if self.config.use_usync {
+                    let active_id = self.next_stanza_id();
+                    let _ = transport.send_node(&build_active_iq(&active_id)).await;
+                    let _ = transport
+                        .send_node(&build_presence_available(&self.config.push_name))
+                        .await;
+                    let grp_id = self.next_stanza_id();
+                    self.pending_groups_iqs.insert(grp_id.clone());
+                    let _ = transport
+                        .send_node(&build_participating_groups_iq(&grp_id))
+                        .await;
+                }
                 if let Err(e) = self.upload_unuploaded_prekeys(transport).await {
                     warn!("failed to upload prekeys after connect: {e}");
                 }
             }
+            "failure" => {
+                let reason = node.get_attr_str("reason").unwrap_or_default();
+                warn!("login <failure> reason={reason:?} attrs={:?}", node.attrs);
+                self.emit(ClientEvent::Error(ClientError::Protocol(format!(
+                    "login failure ({reason})"
+                ))));
+            }
             "message" => self.handle_incoming_message(transport, &node).await?,
             "ack" => self.handle_ack(&node)?,
             "receipt" => self.handle_receipt(&node)?,
-            "notification" => self.handle_notification(transport, &node).await?,
+            "notification" => {
+                info!(
+                    "received <notification type={:?} from={:?}>",
+                    node.get_attr_str("type"),
+                    node.get_attr_str("from")
+                );
+                self.handle_notification(transport, &node).await?;
+            }
             "ib" => {
+                let tags: Vec<&str> = node.children_nodes().iter().map(|c| c.tag.as_str()).collect();
+                info!("received <ib> children={tags:?}");
                 if let Some(off) = node.find_child("offline") {
-                    debug!("offline sync completed: count={:?}", off.get_attr_str("count"));
+                    info!("offline sync completed: count={:?}", off.get_attr_str("count"));
                 }
             }
-            _ => {}
+            other => {
+                info!("unhandled stanza <{other}> attrs={:?}", node.attrs);
+            }
         }
         Ok(())
     }
@@ -1183,6 +1219,29 @@ impl ClientEngine {
                 info!("confirmed prekey upload up to id {max_id}");
             } else {
                 warn!("server rejected prekey upload: {iq_type}");
+            }
+            return Ok(());
+        }
+
+        if self.pending_groups_iqs.remove(&iq_id) {
+            if iq_type == "result" {
+                let groups = parse_participating_groups_response(&node);
+                info!("fetched {} participating group(s)", groups.len());
+                for (gjid, subj) in groups {
+                    let _ = self.store.update_chat_history_meta(
+                        &gjid,
+                        Some(&subj),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                if let Ok(chats) = self.store.list_chats(100, false) {
+                    self.emit(ClientEvent::ChatListUpdated(chats));
+                }
+            } else {
+                warn!("participating groups IQ failed: {iq_type}");
             }
             return Ok(());
         }
@@ -1337,6 +1396,10 @@ impl ClientEngine {
             .iter()
             .filter(|n| n.tag == "enc")
             .collect();
+        info!(
+            "received <message id={msg_id} from={from_jid} enc_count={}>",
+            enc_nodes.len()
+        );
         if enc_nodes.is_empty() {
             return Ok(());
         }
@@ -1434,7 +1497,7 @@ impl ClientEngine {
                 need_app_state_sync = true;
             }
 
-            let (effective_chat_bare, effective_from_me, effective_e2e) =
+            let (effective_chat_bare, effective_from_me, is_dsm_echo, effective_e2e) =
                 if let Some(dsm) = &e2e.device_sent_message
                     && let Some(inner) = &dsm.message
                 {
@@ -1444,13 +1507,13 @@ impl ClientEngine {
                         .and_then(|s| s.parse::<Jid>().ok())
                         .map(|j| j.bare_string())
                         .unwrap_or_else(|| chat_bare.clone());
-                    (dest_bare, true, inner.as_ref())
+                    (dest_bare, true, true, inner.as_ref())
                 } else {
                     let is_self = my_bare.as_deref() == Some(sender_bare.as_str())
                         || my_lid_bare.as_deref() == Some(sender_bare.as_str());
-                    (chat_bare.clone(), is_self, &e2e)
+                    (chat_bare.clone(), is_self, is_self && e2e.protocol_message.is_none(), &e2e)
                 };
-            if effective_from_me {
+            if is_dsm_echo {
                 any_from_me = true;
             }
 

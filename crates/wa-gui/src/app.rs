@@ -149,6 +149,15 @@ impl WaGuiApp {
                 }
                 ClientEvent::ChatListUpdated(chats) => {
                     self.chats = chats;
+                    if let Some(active) = &self.active_chat_jid
+                        && self.messages.is_empty()
+                    {
+                        self.send_cmd(ClientCommand::FetchMessages {
+                            chat_jid: active.clone(),
+                            before_timestamp: None,
+                            limit: self.page_size,
+                        });
+                    }
                 }
                 ClientEvent::MessagesPage {
                     chat_jid,

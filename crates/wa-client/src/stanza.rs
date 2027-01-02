@@ -76,7 +76,7 @@ pub fn build_client_payload(
         return ClientPayload {
             username,
             device,
-            passive: Some(true),
+            passive: Some(false),
             pull: Some(true),
             lid_db_migrated: Some(true),
             lc: Some(1),
@@ -686,4 +686,54 @@ pub fn build_participants_message_stanza(
         msg = msg.attr("phash", ph);
     }
     msg.children(children)
+}
+
+pub fn build_active_iq(id: &str) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "passive")
+        .attr("type", "set")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .children(vec![Node::new("active")])
+}
+
+pub fn build_presence_available(push_name: &str) -> Node {
+    Node::new("presence")
+        .attr("type", "available")
+        .attr("name", push_name)
+}
+
+pub fn build_participating_groups_iq(id: &str) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:g2")
+        .attr("type", "get")
+        .attr_jid("to", Jid::server_only("g.us"))
+        .children(vec![Node::new("participating").children(vec![
+            Node::new("participants"),
+            Node::new("description"),
+        ])])
+}
+
+pub fn parse_participating_groups_response(resp: &Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(groups) = resp.find_child("groups") else {
+        return out;
+    };
+    for g in groups.children_nodes() {
+        if g.tag != "group" {
+            continue;
+        }
+        let Some(id_attr) = g.get_attr_str("id") else {
+            continue;
+        };
+        let jid = if id_attr.contains('@') {
+            id_attr
+        } else {
+            format!("{id_attr}@g.us")
+        };
+        let subject = g.get_attr_str("subject").unwrap_or_else(|| jid.clone());
+        out.push((jid, subject));
+    }
+    out
 }

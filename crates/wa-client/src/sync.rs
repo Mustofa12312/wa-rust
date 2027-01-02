@@ -307,28 +307,45 @@ pub async fn process_app_state_sync_response(
     Ok(total)
 }
 
-/// Downloads, decrypts (`MediaType::History`), zlib-decompresses, and stores a `HistorySyncNotification`.
+/// Downloads/extracts, decrypts (`MediaType::History`), zlib-decompresses, and stores a `HistorySyncNotification`.
 pub async fn process_history_sync_notification(
     http: &reqwest::Client,
     store: &WaStore,
     notif: &HistorySyncNotification,
 ) -> Result<usize, ClientError> {
-    let direct_path = notif
-        .direct_path
-        .as_deref()
-        .ok_or_else(|| ClientError::Media("history sync missing direct_path".into()))?;
-    let media_key: [u8; 32] = notif
-        .media_key
-        .as_deref()
-        .ok_or_else(|| ClientError::Media("history sync missing media_key".into()))?
-        .try_into()
-        .map_err(|_| ClientError::Media("history sync invalid media_key length".into()))?;
+    let plain_bytes = if let Some(inline) = notif
+        .initial_hist_bootstrap_inline_payload
+        .as_ref()
+        .filter(|b| !b.is_empty())
+    {
+        tracing::info!(
+            "processing inline history sync payload ({} bytes)",
+            inline.len()
+        );
+        inline.to_vec()
+    } else {
+        let direct_path = notif
+            .direct_path
+            .as_deref()
+            .ok_or_else(|| ClientError::Media("history sync missing direct_path".into()))?;
+        let media_key: [u8; 32] = notif
+            .media_key
+            .as_deref()
+            .ok_or_else(|| ClientError::Media("history sync missing media_key".into()))?
+            .try_into()
+            .map_err(|_| ClientError::Media("history sync invalid media_key length".into()))?;
 
-    let url = format!("https://mmg.whatsapp.net{}", normalize_dp(direct_path));
-    let expected_sha = notif.file_sha256.as_deref().map(|b| b.to_vec());
-    let plain_bytes =
-        download_and_decrypt_to_bytes(http, &url, &media_key, MediaType::History, expected_sha.as_deref())
-            .await?;
+        let url = format!("https://mmg.whatsapp.net{}", normalize_dp(direct_path));
+        let expected_sha = notif.file_sha256.as_deref().map(|b| b.to_vec());
+        download_and_decrypt_to_bytes(
+            http,
+            &url,
+            &media_key,
+            MediaType::History,
+            expected_sha.as_deref(),
+        )
+        .await?
+    };
 
     let mut decompressed = Vec::new();
     let mut decoder = ZlibDecoder::new(plain_bytes.as_slice());
@@ -338,6 +355,12 @@ pub async fn process_history_sync_notification(
 
     let hs = HistorySync::decode(decompressed.as_slice())
         .map_err(|e| ClientError::Protocol(format!("history sync protobuf decode failed: {e}")))?;
+    tracing::info!(
+        "decoded HistorySync sync_type={:?} conversations={} pushnames={}",
+        hs.sync_type,
+        hs.conversations.len(),
+        hs.pushnames.len()
+    );
 
     let now = chrono::Utc::now().timestamp();
     for pn in &hs.pushnames {

@@ -139,6 +139,10 @@ message HistorySyncNotification {
   optional HistorySyncType sync_type = 6;
   optional uint32 chunk_order = 7;
   optional string original_message_id = 8;
+  optional uint32 progress = 9;
+  optional int64 oldest_msg_in_chunk_timestamp_sec = 10;
+  optional bytes initial_hist_bootstrap_inline_payload = 11;
+  optional string peer_data_request_session_id = 12;
 
   enum HistorySyncType {
     INITIAL_BOOTSTRAP = 0;
