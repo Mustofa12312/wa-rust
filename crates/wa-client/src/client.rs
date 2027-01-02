@@ -6,10 +6,11 @@ use crate::stanza::{
     build_active_iq, build_app_state_sync_iq, build_encrypted_message_stanza, build_group_info_iq,
     build_media_conn_iq, build_multi_prekey_query_iq, build_pair_success_ack,
     build_participants_message_stanza, build_participating_groups_iq, build_ping_iq, build_pong_iq,
-    build_prekey_upload_iq, build_presence_available, build_receipt_node, build_retry_receipt_node,
-    build_usync_devices_iq, compute_phash, format_qr_payload, parse_group_info_response,
-    parse_media_conn_response, parse_multi_prekey_bundle_response,
-    parse_participating_groups_response, parse_usync_devices_response,
+    build_prekey_upload_iq, build_presence_available, build_profile_picture_iq, build_receipt_node,
+    build_retry_receipt_node, build_usync_devices_iq, compute_phash, format_qr_payload,
+    parse_group_info_response, parse_media_conn_response, parse_multi_prekey_bundle_response,
+    parse_participating_groups_response, parse_profile_picture_response,
+    parse_usync_devices_response,
 };
 use crate::sync::{
     apply_syncd_patch, extract_ui_content, process_app_state_sync_response,
@@ -36,7 +37,7 @@ use wa_proto::e2e::{
     ImageMessage, Message as E2eMessage, ProtocolMessage, SenderKeyDistributionMessage,
 };
 use wa_proto::syncd::SyncdPatch;
-use wa_store::{MessageStatus, StoredDeviceIdentity, StoredMessage, WaStore};
+use wa_store::{ensure_secure_dir, MessageStatus, StoredDeviceIdentity, StoredMessage, WaStore};
 
 const BOUNDED_CHANNEL_CAPACITY: usize = 256;
 const MAX_DECRYPT_RETRIES: u8 = 3;
@@ -116,6 +117,7 @@ struct ClientEngine {
     pending_app_state_iqs: HashSet<String>,
     pending_prekey_uploads: HashMap<String, u32>,
     pending_groups_iqs: HashSet<String>,
+    pending_avatar_iqs: HashMap<String, String>,
     qr_refs: Vec<String>,
     qr_ref_index: usize,
 }
@@ -143,6 +145,7 @@ impl ClientEngine {
             pending_app_state_iqs: HashSet::new(),
             pending_prekey_uploads: HashMap::new(),
             pending_groups_iqs: HashSet::new(),
+            pending_avatar_iqs: HashMap::new(),
             qr_refs: Vec::new(),
             qr_ref_index: 0,
         }
@@ -162,7 +165,7 @@ impl ClientEngine {
         self.emit(ClientEvent::ConnectionStateChanged(
             ConnectionState::Disconnected,
         ));
-        if let Ok(chats) = self.store.list_chats(100, false) {
+        if let Ok(chats) = self.store.list_chats(300, false) {
             self.emit(ClientEvent::ChatListUpdated(chats));
         }
 
@@ -230,6 +233,7 @@ impl ClientEngine {
                     self.pending_app_state_iqs.clear();
                     self.pending_prekey_uploads.clear();
                     self.pending_groups_iqs.clear();
+                    self.pending_avatar_iqs.clear();
                     self.qr_refs.clear();
                     self.qr_ref_index = 0;
 
@@ -414,13 +418,13 @@ impl ClientEngine {
                 }
             }
             ClientCommand::RefreshChats => {
-                if let Ok(chats) = self.store.list_chats(100, false) {
+                if let Ok(chats) = self.store.list_chats(300, false) {
                     self.emit(ClientEvent::ChatListUpdated(chats));
                 }
             }
             ClientCommand::MarkRead { chat_jid } => {
                 let _ = self.store.mark_chat_read(&chat_jid);
-                if let Ok(chats) = self.store.list_chats(100, false) {
+                if let Ok(chats) = self.store.list_chats(300, false) {
                     self.emit(ClientEvent::ChatListUpdated(chats));
                 }
             }
@@ -432,7 +436,7 @@ impl ClientEngine {
                 let disp = title.unwrap_or_else(|| bare.clone());
                 if let Err(e) = self.store.ensure_chat_exists(&bare, &disp) {
                     self.emit(ClientEvent::Error(e.into()));
-                } else if let Ok(chats) = self.store.list_chats(100, false) {
+                } else if let Ok(chats) = self.store.list_chats(300, false) {
                     self.emit(ClientEvent::ChatListUpdated(chats));
                 }
             }
@@ -481,9 +485,13 @@ impl ClientEngine {
             }
             ClientCommand::MarkRead { chat_jid } => {
                 self.store.mark_chat_read(&chat_jid)?;
-                if let Ok(chats) = self.store.list_chats(100, false) {
+                if let Ok(chats) = self.store.list_chats(300, false) {
                     self.emit(ClientEvent::ChatListUpdated(chats));
                 }
+                Ok(())
+            }
+            ClientCommand::FetchAvatar { jid } => {
+                self.request_avatar(transport, &jid).await;
                 Ok(())
             }
             other => {
@@ -1001,7 +1009,7 @@ impl ClientEngine {
         }
 
         self.emit(ClientEvent::MessageReceived(UiMessage::from(stored.clone())));
-        if let Ok(chats) = self.store.list_chats(100, false) {
+        if let Ok(chats) = self.store.list_chats(300, false) {
             self.emit(ClientEvent::ChatListUpdated(chats));
         }
         Ok(())
@@ -1227,6 +1235,7 @@ impl ClientEngine {
             if iq_type == "result" {
                 let groups = parse_participating_groups_response(&node);
                 info!("fetched {} participating group(s)", groups.len());
+                let sample_jids: Vec<String> = groups.iter().take(25).map(|(j, _)| j.clone()).collect();
                 for (gjid, subj) in groups {
                     let _ = self.store.update_chat_history_meta(
                         &gjid,
@@ -1237,11 +1246,33 @@ impl ClientEngine {
                         None,
                     );
                 }
-                if let Ok(chats) = self.store.list_chats(100, false) {
+                if let Ok(chats) = self.store.list_chats(300, false) {
                     self.emit(ClientEvent::ChatListUpdated(chats));
+                }
+                for jid in sample_jids {
+                    self.request_avatar(transport, &jid).await;
                 }
             } else {
                 warn!("participating groups IQ failed: {iq_type}");
+            }
+            return Ok(());
+        }
+
+        if let Some(target_jid) = self.pending_avatar_iqs.remove(&iq_id) {
+            if iq_type == "result"
+                && let Some(url) = parse_profile_picture_response(&node)
+            {
+                let http = self.http.clone();
+                let media_dir = self.config.media_dir.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(path) = download_avatar_file(&http, &media_dir, &target_jid, &url).await {
+                        let _ = tx.send(ClientEvent::AvatarReady {
+                            jid: target_jid,
+                            path: path.to_string_lossy().to_string(),
+                        });
+                    }
+                });
             }
             return Ok(());
         }
@@ -1403,12 +1434,14 @@ impl ClientEngine {
         if enc_nodes.is_empty() {
             return Ok(());
         }
+        let mut sorted_enc = enc_nodes;
         // Process pkmsg/msg before skmsg when a group message bundles sender key distribution + payload.
-        enc_nodes.sort_by_key(|n| match n.get_attr_str("type").as_deref() {
+        sorted_enc.sort_by_key(|n| match n.get_attr_str("type").as_deref() {
             Some("pkmsg") => 0,
             Some("msg") => 1,
             _ => 2,
         });
+        let enc_nodes = sorted_enc;
 
         let identity = self
             .store
@@ -1538,7 +1571,7 @@ impl ClientEngine {
                 self.store
                     .insert_message(&effective_chat_bare, &stored, !effective_from_me)?;
                 self.emit(ClientEvent::MessageReceived(UiMessage::from(stored)));
-                if let Ok(chats) = self.store.list_chats(100, false) {
+                if let Ok(chats) = self.store.list_chats(300, false) {
                     self.emit(ClientEvent::ChatListUpdated(chats));
                 }
             }
@@ -1555,17 +1588,41 @@ impl ClientEngine {
         Ok(())
     }
 
+    async fn request_avatar(&mut self, transport: &mut WaTransport, jid_str: &str) {
+        let Ok(jid) = jid_str.parse::<Jid>() else {
+            return;
+        };
+        let bare = jid.bare_string();
+        let cached = avatar_cache_path(&self.config.media_dir, &bare);
+        if cached.exists()
+            && let Ok(meta) = std::fs::metadata(&cached)
+            && let Ok(modified) = meta.modified()
+            && modified
+                .elapsed()
+                .is_ok_and(|age| age < Duration::from_secs(6 * 3600))
+        {
+            self.emit(ClientEvent::AvatarReady {
+                jid: bare,
+                path: cached.to_string_lossy().to_string(),
+            });
+            return;
+        }
+        if self.pending_avatar_iqs.values().any(|v| v == &bare) {
+            return;
+        }
+        let iq_id = self.next_stanza_id();
+        self.pending_avatar_iqs.insert(iq_id.clone(), bare);
+        let iq = build_profile_picture_iq(&iq_id, &jid);
+        let _ = transport.send_node(&iq).await;
+    }
+
     fn decrypt_pkmsg(
         &self,
         signal_id: &wa_crypto::IdentityKeyPair,
-        _sender_bare: &str,
-        _device_id: u16,
+        sender_bare: &str,
+        device_id: u16,
         ct_bytes: &[u8],
     ) -> Result<DecryptOutcome, ClientError> {
-        let spk = self
-            .store
-            .load_latest_signed_prekey()?
-            .ok_or_else(|| ClientError::Storage("missing signed prekey".into()))?;
         let proto_slice = if ct_bytes.len() > 1 && (ct_bytes[0] >> 4) == 3 {
             &ct_bytes[1..]
         } else {
@@ -1573,6 +1630,27 @@ impl ClientEngine {
         };
         let pk_msg = wa_proto::e2e::PreKeySignalMessage::decode(proto_slice)
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
+
+        // Standard libsignal behavior: when a sender transmits a burst of concurrent `pkmsg`
+        // stanzas sharing the same base_key before receiving an ACK, the first `pkmsg` creates
+        // the session and consumes the one-time prekey; subsequent `pkmsg`s must decrypt their
+        // inner Whisper message using that existing session rather than re-running X3DH without OPK.
+        if let Some(inner) = pk_msg.message.as_ref()
+            && let Some(mut existing) = self.store.load_session(sender_bare, device_id)?
+            && let Ok(pt) = existing.decrypt(&signal_id.dh.public, inner)
+        {
+            return Ok((pt, Some((existing, None))));
+        }
+
+        let spk = match pk_msg.signed_pre_key_id {
+            Some(id) => self
+                .store
+                .load_signed_prekey(id)?
+                .or(self.store.load_latest_signed_prekey()?),
+            None => self.store.load_latest_signed_prekey()?,
+        }
+        .ok_or_else(|| ClientError::Storage("missing signed prekey".into()))?;
+
         let opk = match pk_msg.pre_key_id {
             Some(id) => self.store.load_prekey(id)?,
             None => None,
@@ -1751,4 +1829,47 @@ pub fn compute_backoff_with_jitter(initial_ms: u64, max_ms: u64, attempt: u32) -
     base.saturating_sub(jitter_span)
         .saturating_add(offset)
         .min(max_ms)
+}
+
+fn avatar_cache_path(media_dir: &Path, bare_jid: &str) -> std::path::PathBuf {
+    let safe: String = bare_jid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    media_dir.join("avatars").join(format!("{safe}.jpg"))
+}
+
+async fn download_avatar_file(
+    http: &reqwest::Client,
+    media_dir: &Path,
+    bare_jid: &str,
+    url: &str,
+) -> Result<std::path::PathBuf, ClientError> {
+    let dir = media_dir.join("avatars");
+    ensure_secure_dir(&dir)?;
+    let final_path = avatar_cache_path(media_dir, bare_jid);
+    let tmp_path = dir.join(format!(
+        ".{}.tmp",
+        final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("avatar")
+    ));
+    let bytes = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| ClientError::Media(e.to_string()))?
+        .error_for_status()
+        .map_err(|e| ClientError::Media(e.to_string()))?
+        .bytes()
+        .await
+        .map_err(|e| ClientError::Media(e.to_string()))?;
+    tokio::fs::write(&tmp_path, &bytes)
+        .await
+        .map_err(|e| ClientError::Media(e.to_string()))?;
+    tokio::fs::rename(&tmp_path, &final_path)
+        .await
+        .map_err(|e| ClientError::Media(e.to_string()))?;
+    Ok(final_path)
 }

@@ -788,6 +788,171 @@ mod tests {
         server.await.unwrap();
         handle.send_command(ClientCommand::Shutdown).await.unwrap();
         let _ = join.await;
+        assert_eq!(got_1_to_1_ok, true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_pkmsg_burst_with_same_prekey_decrypts_cleanly() {
+        let dir = std::env::temp_dir().join(format!("wa_client_pkburst_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = wa_store::WaStore::open(&dir.join("wa.db")).unwrap();
+        let mut bob_id = store.get_or_init_device_identity("bob").unwrap();
+        bob_id.jid = Some("628222000111:1@s.whatsapp.net".to_string());
+        bob_id.paired_at = Some(1735300000);
+        store.save_device_identity(&bob_id).unwrap();
+        store.mark_prekeys_uploaded(50).unwrap();
+
+        let bob_spk = store.load_latest_signed_prekey().unwrap().unwrap();
+        let bob_opk = store.load_prekey(1).unwrap().unwrap();
+        let bob_bundle = PreKeyBundle {
+            registration_id: bob_id.registration_id,
+            identity_dh_pub: bob_id.identity_dh_pub,
+            signed_prekey_id: bob_spk.id,
+            signed_prekey_pub: bob_spk.keypair.public,
+            signed_prekey_sig: bob_spk.signature.clone(),
+            one_time_prekey_id: Some(bob_opk.id),
+            one_time_prekey_pub: Some(bob_opk.keypair.public),
+        };
+        drop(store);
+
+        let alice_id = IdentityKeyPair::generate(8888);
+        let alice_signal = alice_id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_priv, _) = generate_noise_keypair().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let mut fb = FrameBuffer::new();
+            let mut hs = NoiseHandshake::new_responder(&server_priv).unwrap();
+            let first = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(b) => b,
+                _ => unreachable!(),
+            };
+            fb.push(&first[4..]);
+            let ch = fb.next_frame().unwrap().unwrap();
+            let sh = hs.respond_server_hello(&ch, b"cert").unwrap();
+            ws.send(WsMessage::Binary(encode_frame(&sh, None).unwrap()))
+                .await
+                .unwrap();
+            let cf_pkt = match ws.next().await.unwrap().unwrap() {
+                WsMessage::Binary(b) => b,
+                _ => unreachable!(),
+            };
+            fb.push(&cf_pkt);
+            let cf = fb.next_frame().unwrap().unwrap();
+            let (_, mut tr) = hs.complete_server(&cf).unwrap();
+
+            let succ = Node::new("success");
+            ws.send(WsMessage::Binary(
+                encode_frame(&tr.encrypt(&marshal(&succ, false).unwrap()).unwrap(), None).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            // Simulate primary phone sending 4 concurrent PreKeySignalMessages using OPK #1
+            let m0 = E2eMessage {
+                conversation: Some("Burst 0".to_string()),
+                ..Default::default()
+            };
+            let (mut alice_sess, ct0) = SessionState::initiate_x3dh_and_encrypt(
+                &alice_signal,
+                &bob_bundle,
+                &wa_crypto::pad_wa_message(&m0.encode_to_vec()),
+            )
+            .unwrap();
+            let pk0 = match ct0 {
+                SignalCiphertext::PreKey(b) => b,
+                _ => unreachable!(),
+            };
+            let pk0_proto = wa_proto::e2e::PreKeySignalMessage::decode(&pk0[1..]).unwrap();
+
+            let mut burst_wires = vec![pk0];
+            for idx in 1..=3 {
+                let mi = E2eMessage {
+                    conversation: Some(format!("Burst {idx}")),
+                    ..Default::default()
+                };
+                let ct_i = match alice_sess
+                    .encrypt(
+                        &alice_signal.dh.public,
+                        &wa_crypto::pad_wa_message(&mi.encode_to_vec()),
+                    )
+                    .unwrap()
+                {
+                    SignalCiphertext::Whisper(b) => b,
+                    _ => unreachable!(),
+                };
+                let mut wrapped = vec![0x33u8];
+                let pk_i = wa_proto::e2e::PreKeySignalMessage {
+                    registration_id: pk0_proto.registration_id,
+                    pre_key_id: pk0_proto.pre_key_id,
+                    signed_pre_key_id: pk0_proto.signed_pre_key_id,
+                    base_key: pk0_proto.base_key.clone(),
+                    identity_key: pk0_proto.identity_key.clone(),
+                    message: Some(ct_i.into()),
+                };
+                wrapped.extend_from_slice(&pk_i.encode_to_vec());
+                burst_wires.push(wrapped);
+            }
+
+            for (idx, w) in burst_wires.into_iter().enumerate() {
+                let stanza = Node::new("message")
+                    .attr("id", format!("BURST-{idx}"))
+                    .attr("type", "text")
+                    .attr("t", format!("{}", 1735300600 + idx))
+                    .attr_jid("from", Jid::user("628555000999"))
+                    .children(vec![Node::new("enc").attr("v", "2").attr("type", "pkmsg").bytes(w)]);
+                ws.send(WsMessage::Binary(
+                    encode_frame(&tr.encrypt(&marshal(&stanza, false).unwrap()).unwrap(), None).unwrap(),
+                ))
+                .await
+                .unwrap();
+            }
+
+            let mut receipts = 0;
+            while receipts < 4 {
+                let pkt = match ws.next().await.unwrap().unwrap() {
+                    WsMessage::Binary(b) => b,
+                    _ => continue,
+                };
+                fb.push(&pkt);
+                while let Some(raw) = fb.next_frame().unwrap() {
+                    let node = unmarshal(&tr.decrypt(&raw).unwrap()).unwrap();
+                    if node.tag == "receipt" && node.get_attr_str("type").is_none() {
+                        receipts += 1;
+                    }
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::with_data_dir(dir.clone());
+        cfg.ws_url = format!("ws://{addr}");
+        cfg.verify_noise_cert = false;
+        cfg.use_usync = false;
+
+        let (handle, join) = spawn_client(cfg).unwrap();
+        let mut rx = handle.subscribe();
+        handle.send_command(ClientCommand::Connect).await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while received.len() < 4 {
+                if let Ok(ClientEvent::MessageReceived(m)) = rx.recv().await {
+                    received.push(m.body);
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(received, vec!["Burst 0", "Burst 1", "Burst 2", "Burst 3"]);
+        server.await.unwrap();
+        handle.send_command(ClientCommand::Shutdown).await.unwrap();
+        let _ = join.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

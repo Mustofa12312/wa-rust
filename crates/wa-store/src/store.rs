@@ -646,13 +646,13 @@ impl WaStore {
         let sql = if include_archived {
             "SELECT jid, title, unread_count, last_msg_ts, last_msg_preview, pinned, archived, muted_until
              FROM chats
-             ORDER BY pinned DESC, last_msg_ts DESC
+             ORDER BY pinned DESC, (last_msg_ts > 0) DESC, last_msg_ts DESC, title COLLATE NOCASE ASC
              LIMIT ?1"
         } else {
             "SELECT jid, title, unread_count, last_msg_ts, last_msg_preview, pinned, archived, muted_until
              FROM chats
              WHERE archived = 0
-             ORDER BY pinned DESC, last_msg_ts DESC
+             ORDER BY pinned DESC, (last_msg_ts > 0) DESC, last_msg_ts DESC, title COLLATE NOCASE ASC
              LIMIT ?1"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -667,6 +667,22 @@ impl WaStore {
                     pinned: r.get::<_, i32>(5)? != 0,
                     archived: r.get::<_, i32>(6)? != 0,
                     muted_until: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_contacts(&self) -> Result<Vec<ContactRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT jid, name, push_name, updated_at FROM contacts")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ContactRecord {
+                    jid: r.get(0)?,
+                    name: r.get(1)?,
+                    push_name: r.get(2)?,
+                    updated_at: r.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

@@ -737,3 +737,19 @@ pub fn parse_participating_groups_response(resp: &Node) -> Vec<(String, String)>
     }
     out
 }
+
+pub fn build_profile_picture_iq(id: &str, target: &Jid) -> Node {
+    Node::new("iq")
+        .attr("id", id)
+        .attr("xmlns", "w:profile:picture")
+        .attr("type", "get")
+        .attr_jid("to", Jid::server_only("s.whatsapp.net"))
+        .attr_jid("target", target.to_bare())
+        .children(vec![Node::new("picture")
+            .attr("type", "preview")
+            .attr("query", "url")])
+}
+
+pub fn parse_profile_picture_response(resp: &Node) -> Option<String> {
+    resp.find_child("picture")?.get_attr_str("url")
+}

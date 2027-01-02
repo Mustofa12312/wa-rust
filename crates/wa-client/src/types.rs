@@ -122,6 +122,9 @@ pub enum ClientCommand {
     DownloadMedia {
         msg_id: String,
     },
+    FetchAvatar {
+        jid: String,
+    },
     MarkRead {
         chat_jid: String,
     },
@@ -152,6 +155,10 @@ pub enum ClientEvent {
     ChatListUpdated(Vec<ChatSummary>),
     MediaReady {
         msg_id: String,
+        path: String,
+    },
+    AvatarReady {
+        jid: String,
         path: String,
     },
     SearchResults {
