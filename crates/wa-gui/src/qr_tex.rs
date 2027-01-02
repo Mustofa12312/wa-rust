@@ -51,6 +51,46 @@ pub fn load_image_texture(
     Some(ctx.load_texture(key, color_img, TextureOptions::LINEAR))
 }
 
+/// Loads a square-cropped circular avatar `TextureHandle` with anti-aliased edge transparency.
+pub fn load_circular_avatar_texture(
+    ctx: &Context,
+    key: &str,
+    path: &std::path::Path,
+    target_px: u32,
+) -> Option<TextureHandle> {
+    let dyn_img = image::open(path).ok()?;
+    let side = dyn_img.width().min(dyn_img.height());
+    let x0 = (dyn_img.width() - side) / 2;
+    let y0 = (dyn_img.height() - side) / 2;
+    let cropped = dyn_img.crop_imm(x0, y0, side, side).resize_exact(
+        target_px,
+        target_px,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut rgba = cropped.to_rgba8();
+    let half = (target_px as f32) * 0.5;
+    let r = half - 0.5;
+
+    for y in 0..target_px {
+        for x in 0..target_px {
+            let dx = (x as f32 + 0.5) - half;
+            let dy = (y as f32 + 0.5) - half;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let px = rgba.get_pixel_mut(x, y);
+            if dist > r + 0.7 {
+                px[3] = 0;
+            } else if dist > r - 0.7 {
+                let alpha = ((r + 0.7 - dist) / 1.4).clamp(0.0, 1.0);
+                px[3] = ((px[3] as f32) * alpha) as u8;
+            }
+        }
+    }
+
+    let size = [target_px as usize, target_px as usize];
+    let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(key, color_img, TextureOptions::LINEAR))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

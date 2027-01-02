@@ -219,6 +219,7 @@ impl TuiApp {
             ClientEvent::MediaReady { msg_id, path } => {
                 self.status_banner = format!("Media {msg_id} tersimpan di {path}");
             }
+            ClientEvent::AvatarReady { .. } => {}
             ClientEvent::SearchResults { results, .. } => {
                 self.search_results = results;
             }

@@ -1,16 +1,17 @@
-use crate::qr_tex::{build_qr_texture, load_image_texture};
+use crate::qr_tex::{build_qr_texture, load_circular_avatar_texture, load_image_texture};
 use chrono::{DateTime, Local, TimeZone};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, TextureHandle, Vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextureHandle, Vec2,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use wa_client::{ClientCommand, ClientEvent, ConnectionState, UiMessage, WaClientHandle};
 use wa_store::{ChatSummary, MessageStatus};
 
 const MAX_MEDIA_TEXTURES: usize = 32;
+const MAX_AVATAR_TEXTURES: usize = 96;
 
 // WhatsApp Web Dark Mode Palette
 const BG_RAIL: Color32 = Color32::from_rgb(32, 44, 51);
@@ -22,10 +23,12 @@ const BG_BUBBLE_OUT: Color32 = Color32::from_rgb(0, 92, 75);
 const BG_BUBBLE_IN: Color32 = Color32::from_rgb(32, 44, 51);
 const BG_ROW_SELECTED: Color32 = Color32::from_rgb(42, 57, 66);
 const BG_DIVIDER: Color32 = Color32::from_rgb(34, 46, 53);
+const BG_DATE_PILL: Color32 = Color32::from_rgb(24, 34, 41);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(0, 168, 132);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(233, 237, 239);
 const TEXT_MUTED: Color32 = Color32::from_rgb(134, 150, 160);
 const TICK_READ: Color32 = Color32::from_rgb(83, 189, 235);
+const AVATAR_DEFAULT_BG: Color32 = Color32::from_rgb(98, 113, 122);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatFilter {
@@ -43,6 +46,7 @@ pub struct WaGuiApp {
 
     conn_state: ConnectionState,
     chats: Vec<ChatSummary>,
+    contacts: HashMap<String, String>,
     active_chat_jid: Option<String>,
     messages: Vec<UiMessage>,
     has_more_messages: bool,
@@ -53,14 +57,19 @@ pub struct WaGuiApp {
     composer: String,
     reply_to_id: Option<String>,
     status_text: String,
+    error_banner: Option<String>,
 
     qr_payload: Option<String>,
     qr_texture: Option<TextureHandle>,
 
-    // Bounded LRU texture cache for downloaded image previews
+    // Bounded LRU caches for downloaded images and circular profile/group avatars
     media_paths: HashMap<String, PathBuf>,
     media_textures: HashMap<String, TextureHandle>,
     media_lru: VecDeque<String>,
+
+    avatar_textures: HashMap<String, TextureHandle>,
+    avatar_lru: VecDeque<String>,
+    avatar_requested: HashSet<String>,
 
     show_new_chat: bool,
     new_chat_input: String,
@@ -81,7 +90,7 @@ impl WaGuiApp {
     ) -> Self {
         apply_wa_dark_theme(&cc.egui_ctx);
 
-        let app = Self {
+        let mut app = Self {
             rt,
             handle,
             event_rx,
@@ -89,6 +98,7 @@ impl WaGuiApp {
             page_size,
             conn_state: ConnectionState::Disconnected,
             chats: Vec::new(),
+            contacts: HashMap::new(),
             active_chat_jid: None,
             messages: Vec::new(),
             has_more_messages: false,
@@ -98,11 +108,15 @@ impl WaGuiApp {
             composer: String::new(),
             reply_to_id: None,
             status_text: "Menghubungkan ke WhatsApp...".to_string(),
+            error_banner: None,
             qr_payload: None,
             qr_texture: None,
             media_paths: HashMap::new(),
             media_textures: HashMap::new(),
             media_lru: VecDeque::new(),
+            avatar_textures: HashMap::new(),
+            avatar_lru: VecDeque::new(),
+            avatar_requested: HashSet::new(),
             show_new_chat: false,
             new_chat_input: String::new(),
             show_global_search: false,
@@ -110,9 +124,20 @@ impl WaGuiApp {
             global_search_results: Vec::new(),
             confirm_logout: false,
         };
+        app.reload_contacts();
         app.send_cmd(ClientCommand::RefreshChats);
         app.send_cmd(ClientCommand::Connect);
         app
+    }
+
+    fn reload_contacts(&mut self) {
+        if let Ok(list) = self.handle.store().list_contacts() {
+            for c in list {
+                if let Some(disp) = c.name.or(c.push_name) {
+                    self.contacts.insert(c.jid, disp);
+                }
+            }
+        }
     }
 
     fn send_cmd(&self, cmd: ClientCommand) {
@@ -129,6 +154,7 @@ impl WaGuiApp {
                     if matches!(st, ConnectionState::Connected) {
                         self.qr_payload = None;
                         self.qr_texture = None;
+                        self.error_banner = None;
                         self.status_text = "Terhubung".to_string();
                     } else if matches!(st, ConnectionState::WaitingForQr) {
                         self.status_text = "Menunggu scan QR...".to_string();
@@ -145,10 +171,12 @@ impl WaGuiApp {
                 ClientEvent::Paired { jid, .. } => {
                     self.qr_payload = None;
                     self.qr_texture = None;
+                    self.error_banner = None;
                     self.status_text = format!("Tertaut sebagai {jid}");
                 }
                 ClientEvent::ChatListUpdated(chats) => {
                     self.chats = chats;
+                    self.reload_contacts();
                     if let Some(active) = &self.active_chat_jid
                         && self.messages.is_empty()
                     {
@@ -179,6 +207,7 @@ impl WaGuiApp {
                     }
                 }
                 ClientEvent::MessageReceived(msg) => {
+                    self.error_banner = None;
                     if !msg.from_me && self.notifications_enabled {
                         let now = chrono::Utc::now().timestamp();
                         let muted = self
@@ -187,7 +216,12 @@ impl WaGuiApp {
                             .find(|c| c.jid == msg.chat_jid)
                             .is_some_and(|c| c.muted_until > now);
                         if !muted {
-                            send_desktop_notification(&msg.sender_jid, &msg.body);
+                            let sender = self
+                                .contacts
+                                .get(&msg.sender_jid)
+                                .map(String::as_str)
+                                .unwrap_or(&msg.sender_jid);
+                            send_desktop_notification(sender, &msg.body);
                         }
                     }
                     if self.active_chat_jid.as_deref() == Some(&msg.chat_jid)
@@ -211,13 +245,17 @@ impl WaGuiApp {
                     let pb = PathBuf::from(&path);
                     self.media_paths.insert(msg_id.clone(), pb.clone());
                     self.insert_media_texture(ctx, &msg_id, &pb);
-                    self.status_text = format!("Media tersimpan: {path}");
+                    self.status_text = "Media selesai diunduh".to_string();
+                }
+                ClientEvent::AvatarReady { jid, path } => {
+                    let pb = PathBuf::from(&path);
+                    self.insert_avatar_texture(ctx, &jid, &pb);
                 }
                 ClientEvent::SearchResults { results, .. } => {
                     self.global_search_results = results;
                 }
                 ClientEvent::Error(e) => {
-                    self.status_text = format!("Error: {e}");
+                    self.error_banner = Some(e.to_string());
                 }
             }
         }
@@ -260,11 +298,39 @@ impl WaGuiApp {
         }
     }
 
+    fn insert_avatar_texture(&mut self, ctx: &egui::Context, jid: &str, path: &Path) {
+        if self.avatar_textures.contains_key(jid) {
+            return;
+        }
+        if let Some(tex) = load_circular_avatar_texture(ctx, &format!("av_{jid}"), path, 88) {
+            if self.avatar_lru.len() >= MAX_AVATAR_TEXTURES
+                && let Some(oldest) = self.avatar_lru.pop_front()
+            {
+                self.avatar_textures.remove(&oldest);
+            }
+            self.avatar_lru.push_back(jid.to_string());
+            self.avatar_textures.insert(jid.to_string(), tex);
+        }
+    }
+
+    fn maybe_request_avatar(&mut self, jid: &str) {
+        if matches!(self.conn_state, ConnectionState::Connected)
+            && !self.avatar_requested.contains(jid)
+            && !self.avatar_textures.contains_key(jid)
+        {
+            self.avatar_requested.insert(jid.to_string());
+            self.send_cmd(ClientCommand::FetchAvatar {
+                jid: jid.to_string(),
+            });
+        }
+    }
+
     fn open_chat(&mut self, jid: String) {
         self.messages.clear();
         self.has_more_messages = false;
         self.reply_to_id = None;
         self.active_chat_jid = Some(jid.clone());
+        self.maybe_request_avatar(&jid);
         self.send_cmd(ClientCommand::FetchMessages {
             chat_jid: jid.clone(),
             before_timestamp: None,
@@ -294,26 +360,23 @@ impl eframe::App for WaGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // Left narrow icon rail (matching WhatsApp Web layout)
         egui::SidePanel::left("wa_icon_rail")
-            .exact_width(56.0)
+            .exact_width(58.0)
             .resizable(false)
-            .frame(Frame::new().fill(BG_RAIL).inner_margin(Margin::symmetric(8, 12)))
+            .frame(Frame::new().fill(BG_RAIL).inner_margin(Margin::symmetric(8, 14)))
             .show(ctx, |ui| {
                 self.draw_icon_rail(ui);
             });
 
-        // Chat list sidebar
         egui::SidePanel::left("wa_chat_sidebar")
-            .default_width(340.0)
-            .min_width(250.0)
+            .default_width(355.0)
+            .min_width(260.0)
             .max_width(480.0)
             .frame(Frame::new().fill(BG_SIDEBAR))
             .show(ctx, |ui| {
                 self.draw_sidebar(ui);
             });
 
-        // Main conversation / QR canvas
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_CHAT_CANVAS))
             .show(ctx, |ui| {
@@ -336,24 +399,58 @@ impl WaGuiApp {
             let unread_chats = self.chats.iter().filter(|c| c.unread_count > 0).count();
             let chat_btn = ui.add_sized(
                 Vec2::new(40.0, 40.0),
-                egui::Button::new(RichText::new("💬").size(18.0)).fill(BG_ROW_SELECTED),
+                egui::Button::new(RichText::new("💬").size(18.0))
+                    .fill(BG_ROW_SELECTED)
+                    .corner_radius(CornerRadius::same(10)),
             );
-            if chat_btn.clicked() {
+            if chat_btn.on_hover_text("Daftar Obrolan").clicked() {
+                self.filter = ChatFilter::All;
                 self.send_cmd(ClientCommand::RefreshChats);
             }
             if unread_chats > 0 {
-                ui.label(
-                    RichText::new(format!("{unread_chats}"))
-                        .size(11.0)
-                        .color(ACCENT_GREEN),
-                );
+                Frame::new()
+                    .fill(ACCENT_GREEN)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{unread_chats}"))
+                                .size(10.5)
+                                .strong()
+                                .color(Color32::BLACK),
+                        );
+                    });
             }
 
             ui.add_space(10.0);
             if ui
                 .add_sized(
                     Vec2::new(40.0, 40.0),
-                    egui::Button::new(RichText::new("➕").size(17.0)).fill(Color32::TRANSPARENT),
+                    egui::Button::new(RichText::new("👥").size(17.0))
+                        .fill(if self.filter == ChatFilter::Groups {
+                            BG_ROW_SELECTED
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .on_hover_text("Filter Grup")
+                .clicked()
+            {
+                self.filter = if self.filter == ChatFilter::Groups {
+                    ChatFilter::All
+                } else {
+                    ChatFilter::Groups
+                };
+            }
+
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    Vec2::new(40.0, 40.0),
+                    egui::Button::new(RichText::new("➕").size(17.0))
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(CornerRadius::same(10)),
                 )
                 .on_hover_text("Obrolan baru")
                 .clicked()
@@ -366,7 +463,9 @@ impl WaGuiApp {
             if ui
                 .add_sized(
                     Vec2::new(40.0, 40.0),
-                    egui::Button::new(RichText::new("🔍").size(17.0)).fill(Color32::TRANSPARENT),
+                    egui::Button::new(RichText::new("🔍").size(17.0))
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(CornerRadius::same(10)),
                 )
                 .on_hover_text("Cari semua pesan (FTS5)")
                 .clicked()
@@ -379,7 +478,8 @@ impl WaGuiApp {
                     .add_sized(
                         Vec2::new(40.0, 36.0),
                         egui::Button::new(RichText::new("⎋").size(17.0))
-                            .fill(Color32::TRANSPARENT),
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(CornerRadius::same(10)),
                     )
                     .on_hover_text("Putuskan / Logout perangkat")
                     .clicked()
@@ -404,7 +504,6 @@ impl WaGuiApp {
     }
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
-        // Header bar
         Frame::new()
             .fill(BG_SIDEBAR)
             .inner_margin(Margin::symmetric(14, 12))
@@ -430,25 +529,32 @@ impl WaGuiApp {
                 });
 
                 ui.add_space(10.0);
-                // Search input
                 Frame::new()
                     .fill(BG_INPUT)
                     .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(12, 6))
+                    .inner_margin(Margin::symmetric(12, 7))
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.chat_search)
-                                .hint_text("Cari atau mulai obrolan baru")
-                                .frame(false)
-                                .desired_width(f32::INFINITY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("🔍").size(13.0).color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.chat_search)
+                                    .hint_text("Cari atau mulai obrolan baru")
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
                     });
 
-                ui.add_space(8.0);
-                // Filter pills matching screenshot
+                ui.add_space(9.0);
                 ui.horizontal(|ui| {
                     self.draw_filter_pill(ui, ChatFilter::All, "Semua");
-                    self.draw_filter_pill(ui, ChatFilter::Unread, "Belum dibaca");
+                    let unread_n = self.chats.iter().filter(|c| c.unread_count > 0).count();
+                    let unread_lbl = if unread_n > 0 {
+                        format!("Belum dibaca {unread_n}")
+                    } else {
+                        "Belum dibaca".to_string()
+                    };
+                    self.draw_filter_pill(ui, ChatFilter::Unread, &unread_lbl);
                     self.draw_filter_pill(ui, ChatFilter::Groups, "Grup");
                 });
             });
@@ -476,8 +582,12 @@ impl WaGuiApp {
             .cloned()
             .collect();
 
+        let mut avatars_to_fetch = Vec::new();
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for chat in filtered {
+            for (idx, chat) in filtered.into_iter().enumerate() {
+                if idx < 24 && !self.avatar_requested.contains(&chat.jid) {
+                    avatars_to_fetch.push(chat.jid.clone());
+                }
                 let selected = self.active_chat_jid.as_deref() == Some(&chat.jid);
                 let row_bg = if selected {
                     BG_ROW_SELECTED
@@ -489,12 +599,17 @@ impl WaGuiApp {
                     .inner_margin(Margin::symmetric(12, 9))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            draw_avatar(ui, &chat.jid, &chat.title, 42.0);
-                            ui.add_space(10.0);
+                            draw_avatar(
+                                ui,
+                                &chat.jid,
+                                self.avatar_textures.get(&chat.jid),
+                                46.0,
+                            );
+                            ui.add_space(11.0);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(truncate_str(&chat.title, 26))
+                                        RichText::new(truncate_str(&chat.title, 25))
                                             .size(15.0)
                                             .strong()
                                             .color(TEXT_PRIMARY),
@@ -507,15 +622,24 @@ impl WaGuiApp {
                                         };
                                         if chat.last_msg_ts > 0 {
                                             ui.label(
-                                                RichText::new(format_ts(chat.last_msg_ts))
+                                                RichText::new(format_chat_list_ts(chat.last_msg_ts))
                                                     .size(11.5)
                                                     .color(ts_col),
                                             );
                                         }
                                     });
                                 });
+                                ui.add_space(2.0);
                                 ui.horizontal(|ui| {
-                                    let preview = chat.last_msg_preview.as_deref().unwrap_or("");
+                                    let preview = chat
+                                        .last_msg_preview
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(if chat.jid.ends_with("@g.us") {
+                                            "Grup WhatsApp"
+                                        } else {
+                                            "Ketuk untuk membuka chat"
+                                        });
                                     ui.label(
                                         RichText::new(truncate_str(preview, 32))
                                             .size(13.0)
@@ -539,6 +663,9 @@ impl WaGuiApp {
                                         if chat.pinned {
                                             ui.label(RichText::new("📌").size(11.0).color(TEXT_MUTED));
                                         }
+                                        if chat.muted_until > chrono::Utc::now().timestamp() {
+                                            ui.label(RichText::new("🔇").size(11.0).color(TEXT_MUTED));
+                                        }
                                     });
                                 });
                             });
@@ -550,14 +677,24 @@ impl WaGuiApp {
                 if resp.clicked() {
                     self.open_chat(chat.jid);
                 }
+                let r = ui.available_rect_before_wrap();
+                ui.painter().hline(
+                    (r.left() + 68.0)..=r.right(),
+                    ui.cursor().top(),
+                    Stroke::new(0.75_f32, BG_DIVIDER),
+                );
             }
         });
+
+        for jid in avatars_to_fetch {
+            self.maybe_request_avatar(&jid);
+        }
     }
 
     fn draw_filter_pill(&mut self, ui: &mut egui::Ui, f: ChatFilter, label: &str) {
         let active = self.filter == f;
         let fill = if active {
-            Color32::from_rgb(10, 51, 44)
+            Color32::from_rgb(10, 54, 44)
         } else {
             BG_INPUT
         };
@@ -614,7 +751,7 @@ impl WaGuiApp {
         ui.centered_and_justified(|ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("wa-rust Desktop")
+                    RichText::new("WhatsApp Pure Rust")
                         .size(26.0)
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -641,15 +778,21 @@ impl WaGuiApp {
             .find(|c| c.jid == active_jid)
             .map(|c| c.title.clone())
             .unwrap_or_else(|| active_jid.clone());
+        let is_group = active_jid.ends_with("@g.us");
 
-        // Top conversation bar
+        // Top conversation header
         Frame::new()
             .fill(BG_HEADER)
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    draw_avatar(ui, &active_jid, &chat_title, 38.0);
-                    ui.add_space(10.0);
+                    draw_avatar(
+                        ui,
+                        &active_jid,
+                        self.avatar_textures.get(&active_jid),
+                        40.0,
+                    );
+                    ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(&chat_title)
@@ -657,16 +800,27 @@ impl WaGuiApp {
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
-                        ui.label(
-                            RichText::new(format!("{active_jid}  ·  {}", self.status_text))
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
+                        let sub = if is_group {
+                            format!("Grup · {}", self.status_text)
+                        } else {
+                            format!("{active_jid} · {}", self.status_text)
+                        };
+                        ui.label(RichText::new(sub).size(12.0).color(TEXT_MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("🔍").size(15.0))
+                                    .fill(Color32::TRANSPARENT),
+                            )
+                            .on_hover_text("Cari pesan")
+                            .clicked()
+                        {
+                            self.show_global_search = true;
+                        }
                         if self.has_more_messages
                             && ui
-                                .button(RichText::new("Muat pesan lama").size(12.0))
+                                .button(RichText::new("Muat lama").size(12.0))
                                 .clicked()
                             && let Some(oldest) = self.messages.first()
                         {
@@ -680,7 +834,27 @@ impl WaGuiApp {
                 });
             });
 
-        // Bottom composer bar (placed before central ScrollArea using BottomUp panel inside CentralPanel)
+        if let Some(err) = self.error_banner.clone() {
+            Frame::new()
+                .fill(Color32::from_rgb(70, 32, 34))
+                .inner_margin(Margin::symmetric(14, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Info sinkronisasi: {err}"))
+                                .size(12.0)
+                                .color(Color32::from_rgb(255, 190, 190)),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Tutup").clicked() {
+                                self.error_banner = None;
+                            }
+                        });
+                    });
+                });
+        }
+
+        // Bottom composer bar
         egui::TopBottomPanel::bottom("wa_composer_bar")
             .frame(Frame::new().fill(BG_HEADER).inner_margin(Margin::symmetric(14, 10)))
             .show_inside(ui, |ui| {
@@ -748,125 +922,167 @@ impl WaGuiApp {
             });
 
         // Scrollable message bubbles
-        let is_group = active_jid.ends_with("@g.us");
         let msgs = self.messages.clone();
         let mut download_req: Option<String> = None;
         let mut reply_req: Option<String> = None;
 
-        let scroll = ScrollArea::vertical()
+        ScrollArea::vertical()
             .auto_shrink([false, false])
-            .stick_to_bottom(true);
-        scroll.show(ui, |ui| {
-            ui.add_space(10.0);
-            let max_bubble_w = (ui.available_width() * 0.68).clamp(220.0, 620.0);
-
-            for msg in &msgs {
-                let align = if msg.from_me {
-                    Align::Max
-                } else {
-                    Align::Min
-                };
-                ui.with_layout(Layout::top_down(align), |ui| {
-                    let fill = if msg.from_me {
-                        BG_BUBBLE_OUT
-                    } else {
-                        BG_BUBBLE_IN
-                    };
-                    let bubble = Frame::new()
-                        .fill(fill)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .outer_margin(Margin::symmetric(18, 3));
-                    let resp = bubble
-                        .show(ui, |ui| {
-                            ui.set_max_width(max_bubble_w);
-                            if is_group && !msg.from_me {
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add_space(10.0);
+                if msgs.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        Frame::new()
+                            .fill(BG_DATE_PILL)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(&msg.sender_jid)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(avatar_color(&msg.sender_jid)),
-                                );
-                            }
-                            if let Some(rep) = &msg.reply_to_id {
-                                Frame::new()
-                                    .fill(Color32::from_black_alpha(60))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("Membalas {rep}"))
-                                                .size(11.5)
-                                                .color(ACCENT_GREEN),
-                                        );
-                                    });
-                                ui.add_space(4.0);
-                            }
-
-                            if let Some(tex) = self.media_textures.get(&msg.id) {
-                                let sz = tex.size_vec2();
-                                let scale = (320.0 / sz.x).min(1.0);
-                                ui.image((tex.id(), sz * scale));
-                                ui.add_space(4.0);
-                            } else if msg.has_media {
-                                if let Some(path) = self.media_paths.get(&msg.id) {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                path.file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or("file"),
-                                            )
-                                            .size(12.5)
-                                            .color(TEXT_PRIMARY),
-                                        );
-                                        if ui.small_button("Buka").clicked() {
-                                            let _ = std::process::Command::new("xdg-open")
-                                                .arg(path)
-                                                .spawn();
-                                        }
-                                    });
-                                } else if ui.small_button("⬇ Unduh Media").clicked() {
-                                    download_req = Some(msg.id.clone());
-                                }
-                            }
-
-                            ui.label(RichText::new(&msg.body).size(14.0).color(TEXT_PRIMARY));
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if msg.from_me {
-                                    let (tick_str, tick_col) = match msg.status {
-                                        MessageStatus::Pending => ("◷", TEXT_MUTED),
-                                        MessageStatus::ServerAck => ("✓", TEXT_MUTED),
-                                        MessageStatus::Delivered => ("✓✓", TEXT_MUTED),
-                                        MessageStatus::Read => ("✓✓", TICK_READ),
-                                        MessageStatus::Error => ("!", Color32::RED),
-                                    };
-                                    ui.label(RichText::new(tick_str).size(11.0).color(tick_col));
-                                }
-                                ui.label(
-                                    RichText::new(format_ts(msg.timestamp))
-                                        .size(10.5)
+                                    RichText::new("Belum ada pesan tersimpan di obrolan ini. Pesan baru atau sinkronisasi dari ponsel akan muncul di sini.")
+                                        .size(12.5)
                                         .color(TEXT_MUTED),
                                 );
                             });
-                        })
-                        .response
-                        .interact(Sense::click());
+                    });
+                }
 
-                    if resp.secondary_clicked() || resp.double_clicked() {
-                        reply_req = Some(msg.id.clone());
+                let max_bubble_w = (ui.available_width() * 0.68).clamp(220.0, 620.0);
+                let mut prev_day = String::new();
+
+                for msg in &msgs {
+                    let day_label = format_date_pill(msg.timestamp);
+                    if day_label != prev_day {
+                        prev_day = day_label.clone();
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            Frame::new()
+                                .fill(BG_DATE_PILL)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&day_label)
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                        });
+                        ui.add_space(4.0);
                     }
-                    resp.on_hover_text("Klik 2x / klik kanan untuk membalas");
-                });
-            }
 
-            if self.scroll_to_bottom {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
-                self.scroll_to_bottom = false;
-            }
-            ui.add_space(10.0);
-        });
+                    let align = if msg.from_me {
+                        Align::Max
+                    } else {
+                        Align::Min
+                    };
+                    ui.with_layout(Layout::top_down(align), |ui| {
+                        let fill = if msg.from_me {
+                            BG_BUBBLE_OUT
+                        } else {
+                            BG_BUBBLE_IN
+                        };
+                        let bubble = Frame::new()
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .outer_margin(Margin::symmetric(20, 2));
+                        let resp = bubble
+                            .show(ui, |ui| {
+                                ui.set_max_width(max_bubble_w);
+                                if is_group && !msg.from_me {
+                                    let sender_disp = self
+                                        .contacts
+                                        .get(&msg.sender_jid)
+                                        .map(String::as_str)
+                                        .unwrap_or(&msg.sender_jid);
+                                    ui.label(
+                                        RichText::new(sender_disp)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(avatar_color(&msg.sender_jid)),
+                                    );
+                                }
+                                if let Some(rep) = &msg.reply_to_id {
+                                    Frame::new()
+                                        .fill(Color32::from_black_alpha(65))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("Membalas {rep}"))
+                                                    .size(11.5)
+                                                    .color(ACCENT_GREEN),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                }
+
+                                if let Some(tex) = self.media_textures.get(&msg.id) {
+                                    let sz = tex.size_vec2();
+                                    let scale = (320.0 / sz.x).min(1.0);
+                                    ui.image((tex.id(), sz * scale));
+                                    ui.add_space(4.0);
+                                } else if msg.has_media {
+                                    if let Some(path) = self.media_paths.get(&msg.id) {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    path.file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("file"),
+                                                )
+                                                .size(12.5)
+                                                .color(TEXT_PRIMARY),
+                                            );
+                                            if ui.small_button("Buka").clicked() {
+                                                let _ = std::process::Command::new("xdg-open")
+                                                    .arg(path)
+                                                    .spawn();
+                                            }
+                                        });
+                                    } else if ui.small_button("⬇ Unduh Media").clicked() {
+                                        download_req = Some(msg.id.clone());
+                                    }
+                                }
+
+                                ui.label(RichText::new(&msg.body).size(14.0).color(TEXT_PRIMARY));
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if msg.from_me {
+                                        let (tick_str, tick_col) = match msg.status {
+                                            MessageStatus::Pending => ("◷", TEXT_MUTED),
+                                            MessageStatus::ServerAck => ("✓", TEXT_MUTED),
+                                            MessageStatus::Delivered => ("✓✓", TEXT_MUTED),
+                                            MessageStatus::Read => ("✓✓", TICK_READ),
+                                            MessageStatus::Error => ("!", Color32::RED),
+                                        };
+                                        ui.label(RichText::new(tick_str).size(11.0).color(tick_col));
+                                    }
+                                    ui.label(
+                                        RichText::new(format_ts(msg.timestamp))
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+
+                        if resp.secondary_clicked() || resp.double_clicked() {
+                            reply_req = Some(msg.id.clone());
+                        }
+                        resp.on_hover_text("Klik 2x / klik kanan untuk membalas");
+                    });
+                }
+
+                if self.scroll_to_bottom {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                    self.scroll_to_bottom = false;
+                }
+                ui.add_space(10.0);
+            });
 
         if let Some(id) = download_req {
             self.send_cmd(ClientCommand::DownloadMedia { msg_id: id });
@@ -965,6 +1181,8 @@ impl WaGuiApp {
                             let _ = self.handle.store().clear_device_identity();
                             self.chats.clear();
                             self.messages.clear();
+                            self.avatar_textures.clear();
+                            self.avatar_requested.clear();
                             self.active_chat_jid = None;
                             self.confirm_logout = false;
                             self.send_cmd(ClientCommand::Disconnect);
@@ -988,32 +1206,69 @@ fn apply_wa_dark_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-fn draw_avatar(ui: &mut egui::Ui, jid: &str, title: &str, size: f32) {
+fn draw_avatar(ui: &mut egui::Ui, jid: &str, texture: Option<&TextureHandle>, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let col = avatar_color(jid);
-    ui.painter().circle_filled(rect.center(), size * 0.5, col);
-    let initial: String = title
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string());
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        FontId::proportional(size * 0.42),
-        Color32::WHITE,
-    );
+    if let Some(tex) = texture {
+        ui.painter().image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    let c = rect.center();
+    let r = size * 0.5;
+    let is_group = jid.ends_with("@g.us");
+    ui.painter().circle_filled(c, r, AVATAR_DEFAULT_BG);
+    let icon_col = Color32::from_rgb(209, 215, 219);
+
+    if is_group {
+        // Two-person group silhouette
+        ui.painter()
+            .circle_filled(Pos2::new(c.x - r * 0.22, c.y - r * 0.14), r * 0.2, icon_col);
+        ui.painter()
+            .circle_filled(Pos2::new(c.x + r * 0.22, c.y - r * 0.18), r * 0.17, icon_col);
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                Pos2::new(c.x - r * 0.22, c.y + r * 0.28),
+                Vec2::new(r * 0.62, r * 0.34),
+            ),
+            CornerRadius::same((r * 0.18) as u8),
+            icon_col,
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                Pos2::new(c.x + r * 0.24, c.y + r * 0.24),
+                Vec2::new(r * 0.5, r * 0.3),
+            ),
+            CornerRadius::same((r * 0.15) as u8),
+            icon_col,
+        );
+    } else {
+        // Single-person silhouette
+        ui.painter()
+            .circle_filled(Pos2::new(c.x, c.y - r * 0.18), r * 0.25, icon_col);
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                Pos2::new(c.x, c.y + r * 0.32),
+                Vec2::new(r * 0.85, r * 0.4),
+            ),
+            CornerRadius::same((r * 0.22) as u8),
+            icon_col,
+        );
+    }
 }
 
 fn avatar_color(seed: &str) -> Color32 {
     const PALETTE: &[Color32] = &[
-        Color32::from_rgb(0, 136, 122),
-        Color32::from_rgb(91, 118, 224),
-        Color32::from_rgb(179, 98, 199),
-        Color32::from_rgb(214, 122, 65),
-        Color32::from_rgb(66, 152, 181),
-        Color32::from_rgb(189, 86, 119),
+        Color32::from_rgb(0, 168, 132),
+        Color32::from_rgb(83, 189, 235),
+        Color32::from_rgb(179, 136, 255),
+        Color32::from_rgb(245, 166, 35),
+        Color32::from_rgb(255, 122, 162),
+        Color32::from_rgb(130, 210, 140),
     ];
     let sum: usize = seed.bytes().map(usize::from).sum();
     PALETTE[sum % PALETTE.len()]
@@ -1036,6 +1291,32 @@ fn format_ts(ts: i64) -> String {
             .map(|d| d.format("%H:%M").to_string())
             .unwrap_or_else(|| "--:--".to_string()),
     }
+}
+
+fn format_chat_list_ts(ts: i64) -> String {
+    let now = Local::now().date_naive();
+    if let chrono::LocalResult::Single(dt) = Local.timestamp_opt(ts, 0) {
+        if dt.date_naive() == now {
+            return dt.format("%H:%M").to_string();
+        }
+        return dt.format("%d/%m/%Y").to_string();
+    }
+    format_ts(ts)
+}
+
+fn format_date_pill(ts: i64) -> String {
+    let today = Local::now().date_naive();
+    if let chrono::LocalResult::Single(dt) = Local.timestamp_opt(ts, 0) {
+        let d = dt.date_naive();
+        if d == today {
+            return "Hari ini".to_string();
+        }
+        if Some(d) == today.pred_opt() {
+            return "Kemarin".to_string();
+        }
+        return dt.format("%d/%m/%Y").to_string();
+    }
+    "--".to_string()
 }
 
 fn normalize_jid_input(raw: &str) -> String {

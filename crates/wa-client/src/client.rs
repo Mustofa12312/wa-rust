@@ -1422,7 +1422,7 @@ impl ClientEngine {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
-        let mut enc_nodes: Vec<&Node> = node
+        let enc_nodes: Vec<&Node> = node
             .children_nodes()
             .iter()
             .filter(|n| n.tag == "enc")
