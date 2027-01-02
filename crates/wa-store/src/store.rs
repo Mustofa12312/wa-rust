@@ -424,6 +424,10 @@ impl WaStore {
         conn.execute("DELETE FROM signed_prekeys", [])?;
         conn.execute("DELETE FROM app_state_keys", [])?;
         conn.execute("DELETE FROM app_state_versions", [])?;
+        conn.execute("DELETE FROM messages", [])?;
+        conn.execute("DELETE FROM chats", [])?;
+        conn.execute("DELETE FROM contacts", [])?;
+        conn.execute("DELETE FROM media_meta", [])?;
         Ok(())
     }
 

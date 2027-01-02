@@ -302,6 +302,7 @@ impl ClientEngine {
         keepalive.tick().await;
         let mut qr_rotate = tokio::time::interval(Duration::from_secs(20));
         qr_rotate.tick().await;
+        let mut qr_ticks_on_first = 0u8;
 
         loop {
             tokio::select! {
@@ -314,6 +315,11 @@ impl ClientEngine {
                     }
                 }
                 _ = qr_rotate.tick(), if !self.qr_refs.is_empty() => {
+                    if self.qr_ref_index == 0 && qr_ticks_on_first == 0 {
+                        // Keep initial QR ref visible for ~40s before starting 20s rotations.
+                        qr_ticks_on_first = 1;
+                        continue;
+                    }
                     self.qr_ref_index += 1;
                     if self.qr_ref_index < self.qr_refs.len() {
                         if let Ok(Some(identity)) = self.store.load_device_identity() {

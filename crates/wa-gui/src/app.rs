@@ -742,6 +742,30 @@ impl WaGuiApp {
                         }
                         ui.add_space(14.0);
                         ui.label(RichText::new(&self.status_text).size(12.5).color(ACCENT_GREEN));
+                        if let Some(err) = &self.error_banner {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(255, 160, 160)),
+                            );
+                        }
+                        if matches!(self.conn_state, ConnectionState::Disconnected) {
+                            ui.add_space(12.0);
+                            let retry_btn = egui::Button::new(
+                                RichText::new("Muat Ulang QR")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(ACCENT_GREEN)
+                            .corner_radius(CornerRadius::same(8));
+                            if ui.add(retry_btn).clicked() {
+                                self.error_banner = None;
+                                self.status_text = "Menghubungkan ulang...".to_string();
+                                self.send_cmd(ClientCommand::StartPairing);
+                            }
+                        }
                     });
                 });
         });
